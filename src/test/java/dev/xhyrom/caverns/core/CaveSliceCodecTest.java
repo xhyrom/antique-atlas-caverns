@@ -85,4 +85,53 @@ class CaveSliceCodecTest {
 		assertEquals((short) 0, profile.spanAt(15, 15, 12).block());
 		assertEquals(ChunkSliceProfile.FLUID_LAVA, profile.spanAt(15, 15, 12).fluid());
 	}
+
+	@Test
+	void matchNearIncludesCavesSlightlyBelowAndAbove() {
+		ChunkSliceProfile profile = sampleProfile();
+
+		ChunkSliceProfile.SpanMatch below = profile.matchNear(0, 0, -20, 8);
+		assertNotNull(below);
+		assertEquals((short) -30, below.span().floorY());
+		assertEquals(8, below.distance());
+		assertNull(profile.matchNear(0, 0, -20, 7));
+
+		ChunkSliceProfile.SpanMatch above = profile.matchNear(0, 0, -35, 8);
+		assertNotNull(above);
+		assertEquals((short) -30, above.span().floorY());
+		assertEquals(6, above.distance());
+		assertNull(profile.matchNear(0, 0, -35, 5));
+	}
+
+	@Test
+	void matchNearRangeZeroIsExactSliceOnly() {
+		ChunkSliceProfile profile = sampleProfile();
+
+		ChunkSliceProfile.SpanMatch exact = profile.matchNear(0, 0, -29, 0);
+		assertNotNull(exact);
+		assertEquals(0, exact.distance());
+		assertNull(profile.matchNear(0, 0, -27, 0));
+		assertNull(profile.matchNear(0, 0, -20, 0));
+	}
+
+	@Test
+	void matchNearPicksNearestSpanInWindow() {
+		ChunkSliceProfile profile = sampleProfile();
+
+		ChunkSliceProfile.SpanMatch nearest = profile.matchNear(0, 0, -40, 12);
+
+		assertNotNull(nearest);
+		assertEquals((short) -50, nearest.span().floorY());
+		assertEquals(7, nearest.distance());
+	}
+
+	@Test
+	void matchNearIgnoresEmptyColumnsAndRespectsFluid() {
+		ChunkSliceProfile profile = sampleProfile();
+
+		assertNull(profile.matchNear(1, 1, -29, 8));
+		ChunkSliceProfile.SpanMatch match = profile.matchNear(0, 0, -29, 8);
+		assertNotNull(match);
+		assertEquals(ChunkSliceProfile.FLUID_WATER, match.span().fluid());
+	}
 }

@@ -26,6 +26,11 @@ public class CavernsConfig extends WrappedConfig {
 	@IntegerRange(min = 1, max = 1000)
 	public int caveChunkTickLimit = 64;
 
+	@Comment("How many blocks above and below the player's feet Y are included in the Caves at Y view.")
+	@Comment("0 shows only the exact slice. Levels farther from the player are drawn in lighter ink.")
+	@IntegerRange(min = 0, max = 24)
+	public int playerYRange = 8;
+
 	public boolean isSupported(RegistryKey<World> dimension) {
 		return dimension != null && dimensions.contains(dimension.getValue().toString());
 	}

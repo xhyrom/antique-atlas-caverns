@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "dev.xhyrom.caverns"
-version = "0.3.0+1.21.1"
+version = "0.3.1+1.21.1"
 
 base {
     archivesName.set("antique_atlas_caverns")

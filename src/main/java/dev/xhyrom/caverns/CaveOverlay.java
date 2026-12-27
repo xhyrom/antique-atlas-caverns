@@ -61,7 +61,8 @@ public final class CaveOverlay implements AtlasOverlay {
 		if (layer.selector() instanceof CaveLayer.PlayerY) {
 			MinecraftClient client = MinecraftClient.getInstance();
 			int playerY = client.player == null ? 0 : client.player.getBlockY();
-			label = Text.translatable(mode.translationKey(), playerY);
+			int range = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
+			label = Text.translatable(mode.translationKey(), playerY, range);
 		} else {
 			label = Text.translatable(mode.translationKey());
 		}

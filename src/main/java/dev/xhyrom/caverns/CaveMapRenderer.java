@@ -56,9 +56,9 @@ public final class CaveMapRenderer {
 	private record RegionTexture(Identifier id, NativeImageBackedTexture texture, int playerY) {
 	}
 
-	private record Cell(boolean unknown, boolean open, String blockId, String biomeId, byte fluid, int floorY) {
-		static final Cell UNKNOWN = new Cell(true, false, "", "", ChunkSliceProfile.FLUID_NONE, 0);
-		static final Cell ROCK = new Cell(false, false, "", "", ChunkSliceProfile.FLUID_NONE, 0);
+	private record Cell(boolean unknown, boolean open, String blockId, String biomeId, byte fluid, int floorY, int distance) {
+		static final Cell UNKNOWN = new Cell(true, false, "", "", ChunkSliceProfile.FLUID_NONE, 0, 0);
+		static final Cell ROCK = new Cell(false, false, "", "", ChunkSliceProfile.FLUID_NONE, 0, 0);
 	}
 
 	public static boolean bakeChunk(RegistryKey<World> dimension, @Nullable WorldSummary summary, CaveLayer layer, ChunkPos pos, int playerY) {
@@ -114,59 +114,80 @@ public final class CaveMapRenderer {
 			return 0;
 		}
 
-		boolean edge = !isOpen(grid, gx + 1, gz) || !isOpen(grid, gx - 1, gz) || !isOpen(grid, gx, gz + 1) || !isOpen(grid, gx, gz - 1);
+		boolean edge = isKnownSolid(grid, gx + 1, gz) || isKnownSolid(grid, gx - 1, gz) || isKnownSolid(grid, gx, gz + 1) || isKnownSolid(grid, gx, gz - 1);
 		if (edge) return 235;
 
 		boolean near = false;
 		for (int dz = -2; dz <= 2 && !near; dz++) {
 			for (int dx = -2; dx <= 2; dx++) {
 				if (dx == 0 && dz == 0) continue;
-				if (!isOpen(grid, gx + dx, gz + dz)) {
+				if (isKnownSolid(grid, gx + dx, gz + dz)) {
 					near = true;
 					break;
 				}
 			}
 		}
 
+		int alpha;
 		if (cell.fluid() == ChunkSliceProfile.FLUID_WATER) {
-			if (Math.floorMod(worldZ + Math.floorDiv(worldX, 2), 2) == 0 && n < 170) return 150;
-			return n < 12 ? 90 : 0;
-		}
-		if (cell.fluid() == ChunkSliceProfile.FLUID_LAVA) {
-			if (n < 50) return 200;
-			return near ? 80 : 0;
+			alpha = Math.floorMod(worldZ + Math.floorDiv(worldX, 2), 2) == 0 && n < 170 ? 150 : (n < 12 ? 90 : 0);
+		} else if (cell.fluid() == ChunkSliceProfile.FLUID_LAVA) {
+			alpha = n < 50 ? 200 : (near ? 80 : 0);
+		} else {
+			String biome = cell.biomeId();
+			if ("minecraft:lush_caves".equals(biome)) {
+				if (n < 45) {
+					alpha = 170;
+				} else if (Math.floorMod(worldX + worldZ * 3, 5) == 0) {
+					alpha = 105;
+				} else {
+					alpha = near ? 55 : 0;
+				}
+			} else if ("minecraft:dripstone_caves".equals(biome)) {
+				if ((Math.floorMod(worldX, 3) == 0 && Math.floorMod(worldZ, 2) == 0) || n < 22) {
+					alpha = 145;
+				} else {
+					alpha = near ? 65 : 0;
+				}
+			} else if ("minecraft:deep_dark".equals(biome)) {
+				if (Math.floorMod(worldX + worldZ, 3) == 0 && n < 190) {
+					alpha = 120;
+				} else {
+					alpha = n < 16 ? 170 : 0;
+				}
+			} else {
+				boolean deep = cell.floorY() <= 0 || cell.blockId().contains("deepslate");
+				if (deep) {
+					if (near && Math.floorMod(worldX + worldZ, 2) == 0) {
+						alpha = 85;
+					} else if (Math.floorMod(worldX + worldZ, 3) == 0 && n < 170) {
+						alpha = 110;
+					} else {
+						alpha = n < 14 ? 150 : 0;
+					}
+				} else if (near && Math.floorMod(worldX + worldZ, 2) == 0) {
+					alpha = 65;
+				} else if (near && n < 85) {
+					alpha = 40;
+				} else if (n < 12) {
+					alpha = 140;
+				} else {
+					alpha = n < 28 ? 40 : 0;
+				}
+			}
 		}
 
-		String biome = cell.biomeId();
-		if ("minecraft:lush_caves".equals(biome)) {
-			if (n < 45) return 170;
-			if (Math.floorMod(worldX + worldZ * 3, 5) == 0) return 105;
-			return near ? 55 : 0;
+		if (cell.distance() > 1 && alpha > 0) {
+			int fade = Math.max(55, 100 - (cell.distance() - 1) * 5);
+			alpha = alpha * fade / 100;
 		}
-		if ("minecraft:dripstone_caves".equals(biome)) {
-			if ((Math.floorMod(worldX, 3) == 0 && Math.floorMod(worldZ, 2) == 0) || n < 22) return 145;
-			return near ? 65 : 0;
-		}
-		if ("minecraft:deep_dark".equals(biome)) {
-			if (Math.floorMod(worldX + worldZ, 3) == 0 && n < 190) return 120;
-			return n < 16 ? 170 : 0;
-		}
-
-		boolean deep = cell.floorY() <= 0 || cell.blockId().contains("deepslate");
-		if (deep) {
-			if (near && Math.floorMod(worldX + worldZ, 2) == 0) return 85;
-			if (Math.floorMod(worldX + worldZ, 3) == 0 && n < 170) return 110;
-			return n < 14 ? 150 : 0;
-		}
-
-		if (near && Math.floorMod(worldX + worldZ, 2) == 0) return 65;
-		if (near && n < 85) return 40;
-		if (n < 12) return 140;
-		return n < 28 ? 40 : 0;
+		return alpha;
 	}
 
-	private static boolean isOpen(Cell[][] grid, int gx, int gz) {
-		return gx >= 0 && gz >= 0 && gx < 20 && gz < 20 && grid[gz][gx].open();
+	private static boolean isKnownSolid(Cell[][] grid, int gx, int gz) {
+		if (gx < 0 || gz < 0 || gx >= 20 || gz >= 20) return false;
+		Cell cell = grid[gz][gx];
+		return !cell.unknown() && !cell.open();
 	}
 
 	private static int hash8(int x, int z) {
@@ -217,17 +238,20 @@ public final class CaveMapRenderer {
 					}
 					profiles.put(key, profile);
 				}
-				ChunkSliceProfile.Span span = profile.spanAt(localX, localZ, playerY);
-				if (span == null) {
+				int range = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
+				ChunkSliceProfile.SpanMatch match = profile.matchNear(localX, localZ, playerY, range);
+				if (match == null) {
 					return Cell.ROCK;
 				}
+				ChunkSliceProfile.Span span = match.span();
 				return new Cell(
 					false,
 					true,
 					profile.blocks()[span.block()],
 					profile.biomes()[span.biome()],
 					span.fluid(),
-					span.floorY()
+					span.floorY(),
+					match.distance()
 				);
 			}
 
@@ -265,7 +289,8 @@ public final class CaveMapRenderer {
 				blockId,
 				biomeId == null ? "" : biomeId.toString(),
 				!deep ? ChunkSliceProfile.FLUID_NONE : (waterDepth > 0 ? ChunkSliceProfile.FLUID_WATER : ChunkSliceProfile.FLUID_NONE),
-				floorY
+				floorY,
+				0
 			);
 		}
 

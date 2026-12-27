@@ -54,4 +54,35 @@ public final class ChunkSliceProfile {
 		}
 		return null;
 	}
+
+	public record SpanMatch(Span span, int distance) {
+	}
+
+	/**
+	 * Finds the closest cave span whose standable feet levels are within
+	 * {@code range} blocks of {@code feetY}. Distance is measured from the
+	 * player's feet to the nearest standable feet level in that span (0 when
+	 * the player is inside it).
+	 */
+	public SpanMatch matchNear(int x, int z, int feetY, int range) {
+		Span best = null;
+		int bestDistance = Integer.MAX_VALUE;
+		for (Span span : column(x, z)) {
+			int lowestFeet = span.floorY() + 1;
+			int highestFeet = span.ceilingY() - 2;
+			int distance;
+			if (span.containsFeet(feetY)) {
+				distance = 0;
+			} else if (feetY < lowestFeet) {
+				distance = lowestFeet - feetY;
+			} else {
+				distance = feetY - highestFeet;
+			}
+			if (distance <= range && distance < bestDistance) {
+				best = span;
+				bestDistance = distance;
+			}
+		}
+		return best == null ? null : new SpanMatch(best, bestDistance);
+	}
 }
