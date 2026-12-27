@@ -1,6 +1,7 @@
 package dev.xhyrom.caverns;
 
 import dev.xhyrom.caverns.core.AtlasMode;
+import dev.xhyrom.caverns.core.CaveLayer;
 import dev.xhyrom.caverns.core.CurrentBinding;
 import folk.sisby.antique_atlas.gui.AtlasOverlay;
 import folk.sisby.antique_atlas.gui.AtlasRenderer;
@@ -19,7 +20,7 @@ public final class CaveOverlay implements AtlasOverlay {
 	private static final Text TITLE = Text.translatable("gui.antique_atlas_caverns.cave_view");
 	private static final Text UNAVAILABLE = Text.translatable("gui.antique_atlas_caverns.cave_view_unavailable");
 	private static final int BADGE_TEXT_COLOR = 0xFFFFD37A;
-	private static final int BADGE_BACKGROUND = 0xA6000000;
+	private static final int BADGE_BACKGROUND = 0xB02B1A12;
 
 	private final CurrentBinding<AtlasScreen, BookmarkButton> buttons = new CurrentBinding<>();
 
@@ -30,7 +31,7 @@ public final class CaveOverlay implements AtlasOverlay {
 			if (CavernsAtlas.toggle(screen.dim())) {
 				MinecraftClient.getInstance().getSoundManager().play(PositionedSoundInstance.master(SoundEvents.ITEM_BOOK_PAGE_TURN, 1.0F));
 			}
-			button.setSelected(CavernsAtlas.isCaveViewActive() && CavernsAtlas.isSupported(screen.dim()));
+			button.setSelected(CavernsAtlas.isEffective(screen.dim(), CavernsAtlas.currentLayer()));
 		});
 		screen.addChild(button);
 		screen.offsetSideButton(button);
@@ -41,20 +42,30 @@ public final class CaveOverlay implements AtlasOverlay {
 	public void onScreenRender(AtlasScreenRenderContext context) {
 		AtlasScreen screen = context.screen();
 		boolean supported = CavernsAtlas.isSupported(screen.dim());
-		boolean active = supported && CavernsAtlas.isCaveViewActive();
+		CaveLayer layer = CavernsAtlas.currentLayer();
+		boolean effective = CavernsAtlas.isEffective(screen.dim(), layer);
+		boolean active = supported && layer != null;
 
 		BookmarkButton button = buttons.get(screen);
 		if (button != null) {
-			button.setSelected(active);
+			button.setSelected(active && effective);
 			button.setTitle(supported ? TITLE : UNAVAILABLE);
 		}
 
-		if (!active) return;
+		if (!active || !effective) return;
 
 		CaveMapRenderer.draw(screen, context.context());
 
 		AtlasMode mode = CavernsAtlas.currentMode();
-		Text label = Text.translatable(mode.translationKey());
+		Text label;
+		if (layer.selector() instanceof CaveLayer.PlayerY) {
+			MinecraftClient client = MinecraftClient.getInstance();
+			int playerY = client.player == null ? 0 : client.player.getBlockY();
+			label = Text.translatable(mode.translationKey(), playerY);
+		} else {
+			label = Text.translatable(mode.translationKey());
+		}
+
 		TextRenderer textRenderer = MinecraftClient.getInstance().textRenderer;
 		int x = AtlasRenderer.MAP_BORDER_WIDTH + 6;
 		int y = AtlasRenderer.MAP_BORDER_HEIGHT + 6;

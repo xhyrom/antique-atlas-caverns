@@ -11,41 +11,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AtlasModeCycleTest {
 	@Test
-	void phaseTwoCycleIsSurfaceShallowDeepSurface() {
-		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.phaseTwo());
+	void caveCycleIsSurfacePlayerYShallowDeepSurface() {
+		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
 
 		assertTrue(cycle.current().isSurface());
 		assertEquals("surface", cycle.current().id());
 		assertNull(cycle.current().layer());
 
-		AtlasMode shallow = cycle.next();
-		assertFalse(shallow.isSurface());
-		assertEquals("shallow", shallow.id());
-		assertEquals(CaveLayers.SHALLOW, shallow.layer());
+		AtlasMode player = cycle.next();
+		assertFalse(player.isSurface());
+		assertEquals("player_y", player.id());
+		assertEquals(CaveLayers.PLAYER_Y, player.layer());
+		assertTrue(player.layer().selector() instanceof CaveLayer.PlayerY);
 
-		AtlasMode deep = cycle.next();
-		assertEquals("deep", deep.id());
-		assertEquals(CaveLayers.DEEP, deep.layer());
-
+		assertEquals("shallow", cycle.next().id());
+		assertEquals(CaveLayers.SHALLOW, cycle.current().layer());
+		assertEquals("deep", cycle.next().id());
+		assertEquals(CaveLayers.DEEP, cycle.current().layer());
 		assertTrue(cycle.next().isSurface());
 		assertEquals(0, cycle.index());
 	}
 
 	@Test
 	void previousWrapsFromSurfaceToDeep() {
-		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.phaseTwo());
+		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
 
-		AtlasMode deep = cycle.previous();
-
-		assertEquals("deep", deep.id());
-		assertEquals(2, cycle.index());
+		assertEquals("deep", cycle.previous().id());
+		assertEquals(3, cycle.index());
 		assertEquals("shallow", cycle.previous().id());
+		assertEquals("player_y", cycle.previous().id());
 		assertTrue(cycle.previous().isSurface());
 	}
 
 	@Test
 	void resetReturnsToSurface() {
-		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.phaseTwo());
+		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
+		cycle.next();
 		cycle.next();
 		cycle.next();
 
@@ -57,11 +58,12 @@ class AtlasModeCycleTest {
 
 	@Test
 	void modesAndTranslationKeysMatchLayers() {
-		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.phaseTwo());
+		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
 
-		assertEquals(List.of("surface", "shallow", "deep"), cycle.modes().stream().map(AtlasMode::id).toList());
-		assertEquals("gui.antique_atlas_caverns.layer.shallow", cycle.modes().get(1).translationKey());
-		assertEquals("gui.antique_atlas_caverns.layer.deep", cycle.modes().get(2).translationKey());
+		assertEquals(List.of("surface", "player_y", "shallow", "deep"), cycle.modes().stream().map(AtlasMode::id).toList());
+		assertEquals("gui.antique_atlas_caverns.layer.player_y", cycle.modes().get(1).translationKey());
+		assertEquals("gui.antique_atlas_caverns.layer.shallow", cycle.modes().get(2).translationKey());
+		assertEquals("gui.antique_atlas_caverns.layer.deep", cycle.modes().get(3).translationKey());
 	}
 
 	@Test

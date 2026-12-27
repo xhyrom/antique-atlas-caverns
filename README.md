@@ -13,21 +13,27 @@
 
 </div>
 
-**Antique Atlas: Caverns** adds a dark, hand-readable cave map to [Antique Atlas 4](https://modrinth.com/mod/antique-atlas-4), with shallow and deep depth bands.
+**Antique Atlas: Caverns** adds hand-drawn cave maps to [Antique Atlas 4](https://modrinth.com/mod/antique-atlas-4), drawn in the same dark-brown ink on parchment as the atlas itself, with an automatic cave slice at your exact Y level.
 
 ## What is Antique Atlas: Caverns?
 
-Antique Atlas 4 maps the surface of each dimension. Caverns adds cave layers rendered at **block resolution** from the terrain layers Surveyor already records: real tunnels, chambers, water and lava pools appear as dark rock with warm tan shallow passages or blue-grey deep passages. Only chunks you have explored are drawn, so the cave map has the same footprint as your surface map. No new exploration data, network protocol or server plugin is needed.
+Antique Atlas 4 maps the surface of each dimension. Caverns adds cave layers drawn like the rest of the atlas: the bare book parchment stays the background, caves are outlined in dark-brown ink with hand-drawn stippling/hatching for stone, deepslate, water, lava, lush caves, dripstone and deep dark.
+
+- **Caves at Y** follows your feet Y automatically and shows that horizontal cave slice in the book — the cave you are standing in is the cave on the map.
+- **Shallow caves (Y 1–61)** and **Deep caves (Y -63–0)** remain as ink-drawn overview layers built from Surveyor's existing summary layers.
+- Only chunks you have explored on the Antique Atlas surface map are drawn, so the cave map has the same footprint as your book. No server plugin or network protocol is needed.
 
 ## How do I use it?
 
 Open the Antique Atlas as usual (default `M`).
 
-- Click the **cave-view bookmark** on the right side of the atlas, or press `C` while the atlas is open, to cycle **Surface → Shallow caves (Y 1–61) → Deep caves (Y -63–0) → Surface**.
-- A label in the map corner shows the active layer and its Y range. The button is selected whenever a cave layer is active.
+- Click the **cave-view bookmark** on the right side of the atlas, or press `C` while the atlas is open, to cycle **Surface → Caves at Y → Shallow caves (Y 1–61) → Deep caves (Y -63–0) → Surface**.
+- The first cave mode is **Caves at Y <your feet Y>**; the badge updates as you move vertically. Shallow and Deep show their Y ranges in the badge. The bookmark is selected whenever a cave layer is active.
 - `C` is a normal key binding under **Controls → Antique Atlas: Caverns**, so you can rebind it.
 - The selected layer lasts for the current game session and resets to Surface when you disconnect. Cave layers are available in the Overworld by default; other dimensions can be added in the config.
 - Antique Atlas waypoints, player pins, zooming, panning and the book frame keep working in cave modes.
+
+When you are on the surface, **Caves at Y** is mostly blank parchment with sparse rock flecks (there is no cave at your Y). Fly or dig down into a cave and the ink cave layout appears at your level.
 
 ## Supported versions
 
@@ -40,17 +46,18 @@ Antique Atlas 4 itself is a Fabric mod, so Caverns is **Fabric-only** too. On Ne
 
 Download the jar matching your Minecraft version:
 
-- **Fabric / Quilt:** `antique_atlas_caverns-<version>+<minecraft>.jar` (for example `antique_atlas_caverns-0.2.0+1.21.1.jar`)
+- **Fabric / Quilt:** `antique_atlas_caverns-<version>+<minecraft>.jar` (for example `antique_atlas_caverns-0.3.0+1.21.1.jar`)
 
 Required mods: [Antique Atlas 4](https://modrinth.com/mod/antique-atlas-4), [Surveyor](https://modrinth.com/mod/surveyor), [Fabric API](https://modrinth.com/mod/fabric-api) (plus Connector and FFAPI on NeoForge/Forge).
 
 ## Architecture
 
-Caverns is a single Fabric Loom project. Shared, Minecraft-free policy code lives in `core/`; the rest adapts it to Antique Atlas 4, Surveyor and Minecraft 1.21.1.
+Caverns is a single Fabric Loom project. Shared, Minecraft-free policy and data code lives in `core/`; the rest adapts it to Antique Atlas 4, Surveyor and Minecraft 1.21.1.
 
-- **`core/`** — cave layer descriptors (`Band(1, 61)`, `Band(-63, 0)`), the Surface/Shallow/Deep mode cycle, the FIFO bake queue, the single-screen UI binding and the tick policy. Pure Java 17 with JUnit tests.
-- **`CaveAtlasData` / `CavernsAtlas`** — session state, explored-chunk tracking (the same chunks Antique Atlas has surface tiles for), per-layer bake queues and the `END_CLIENT_TICK` driver that only bakes while an `AtlasScreen` is open.
-- **`CaveMapRenderer`** — bakes Surveyor's per-column floor data into lazy 512×512 dynamic region textures (1 pixel per block) with the dark cavern palette (rock, shallow tan, deep blue-grey, water, lava, lush, dripstone, deep dark) and draws them scaled inside the map frame.
+- **`core/`** — cave layer descriptors (`PlayerY`, `Band(1, 61)`, `Band(-63, 0)`), the four-mode cycle, the FIFO bake queue, the single-screen UI binding, the tick policy, and the slice profile + binary codec (`ChunkSliceProfile`, `CaveSliceCodec`). Pure Java 17 with JUnit tests.
+- **`CaveProfileScanner` / `CaveSliceStore`** — client-side exact-Y capture. Loaded chunks are scanned on the client thread into compact vertical cave profiles (open floor/ceiling spans with floor block, biome and fluid), queued with a small per-tick budget, and saved as gzipped region files under `data/antique-atlas-caverns/<world>/<dimension>/` so the exact-Y view survives relogs. No server component; works on normal servers for chunks the client loads.
+- **`CaveAtlasData` / `CavernsAtlas`** — session state, explored-chunk tracking (the same chunks Antique Atlas has surface tiles for), per-layer bake queues, neighbour rebakes for continuous ink outlines, player-Y texture invalidation/tagging, and the `END_CLIENT_TICK` driver that bakes only while an `AtlasScreen` is open.
+- **`CaveMapRenderer`** — bakes explored chunks into lazy 512×512 dynamic region textures (1 pixel per block) using Antique Atlas ink (#330000) on a transparent background. Solid rock is mostly transparent parchment with sparse flecks; cave cells get a 1px ink outline, shaded inner ring and material-specific patterns (stipple, crosshatch, water waves, lava bubbles, moss, stalagmite ticks). Cells outside the explored set stay transparent.
 - **`CaveOverlay`** — the bookmark button, the active-layer badge and the region-texture draw call (with alpha blending restored around it).
 - **`mixin/`** — two small client mixins: `WorldAtlasDataMixin` swaps tiles to empty/clouds in cave modes, seeds explored chunks from `biomeTiles`, forwards terrain updates on the client thread and extends loading state; `AtlasScreenMixin` handles the `C` key.
 
@@ -60,17 +67,20 @@ atlas screen
     ▼
 CaveOverlay + mixins ──► CavernsAtlas / CaveAtlasData ──► core/ (layers, cycle, queue, tick policy)
                               │
+              ┌───────────────┴────────────────┐
+              ▼                                ▼
+    CaveProfileScanner / CaveSliceStore   Surveyor summary layers
+    (client exact-Y profiles on disk)     (Shallow / Deep overview bands)
+              │                                │
+              └───────────────┬────────────────┘
                               ▼
-                        CaveMapRenderer ──► Surveyor per-column layers (Y 1–61, Y -63–0)
-                              │
-                              ▼
-                 512×512 dynamic region textures drawn in the AA book map
+                  CaveMapRenderer: AA4 ink pixels in 512×512 region textures
 ```
 
 ### Building
 
 ```bash
-./gradlew test     # core policy tests
+./gradlew test     # core policy + codec tests
 ./gradlew build    # builds build/libs/antique_atlas_caverns-<version>+1.21.1.jar
 ./gradlew runClient
 ```
@@ -84,9 +94,11 @@ Caverns is configured from `config/antique-atlas-caverns.toml`:
 
 ### Current limitations
 
-- Layers come from Surveyor's existing summary bands: **Shallow caves Y 1–61** and **Deep caves Y -63–0**. Caves above Y 61 below the surface are not stored separately, and a true per-Y or automatic depth-following view needs a denser data source (planned later).
-- Only explored chunks are drawn; unexplored areas stay paper/clouds.
-- In the shallow band, water on a column is surface ocean/lake water above the sea floor, so it is drawn as rock; only deep cave water and aquifers show blue. Lava shows orange in both bands.
+- **Caves at Y** only has data for chunks the client has loaded and scanned (at least once). Chunks explored in an earlier session without Caverns installed, or never loaded on this client, stay blank parchment in player-Y mode until visited; Shallow/Deep bands can still show Surveyor's summary data for them.
+- The scanner ignores open-sky runs and runs whose ceiling is within 2 blocks of the column's world-surface heightmap, so tree canopies, surface ice and open ravines do not masquerade as caves. A cave slice shows the floor of the open span containing your feet Y; flying at the very top of a 1-block gap or above ground shows little/nothing.
+- Opening the atlas rescans the 3×3 chunks around you, so freshly dug shafts near you appear; edits far from you are picked up when that chunk is reloaded or you open the atlas near them.
+- Player-Y mode is only shown when the viewed atlas dimension is your current dimension; tabbing to another dimension via the atlas shows that dimension's surface normally.
+- Shallow/Deep bands come from Surveyor's existing summary bands: Shallow caves Y 1–61, Deep caves Y -63–0; higher caves below the surface are not stored separately. In the shallow band, surface ocean/lake water is drawn as rock; deep cave water gets the wave pattern.
 - The Nether and End are not enabled by default. Surface structure overlay tiles and markers are hidden in cave modes; waypoints and player pins stay visible.
 - Fabric only. Use Connector + FFAPI for NeoForge/Forge; no native Forge/NeoForge jar is published.
 
@@ -94,8 +106,8 @@ Caverns is configured from `config/antique-atlas-caverns.toml`:
 
 Code is licensed under **LGPL-3.0-or-later**; original textures and visual assets are licensed under **CC BY-NC-SA 4.0**. Please match these licenses for add-ons or resource packs that adapt this project, as the Antique Atlas ecosystem requests.
 
-- [Antique Atlas 4](https://github.com/sisby-folk/antique-atlas) by Hunternif, tyra314, Sisby folk and contributors — the map frontend and book UI this add-on extends.
-- [Surveyor](https://github.com/sisby-folk/surveyor) by Sisby folk and contributors — the terrain layer backend.
+- [Antique Atlas 4](https://github.com/sisby-folk/antique-atlas) by Hunternif, tyra314, Sisby folk and contributors — the map frontend, book UI and ink-on-parchment art style this add-on matches.
+- [Surveyor](https://github.com/sisby-folk/surveyor) by Sisby folk and contributors — the terrain layer backend and summary bands.
 - [Hoofprint](https://github.com/HestiMae/hoofprint) — prior art for rendering Surveyor layers into dynamic region textures.
 
 Caverns is an unofficial add-on and is not affiliated with the Antique Atlas or Surveyor maintainers.
