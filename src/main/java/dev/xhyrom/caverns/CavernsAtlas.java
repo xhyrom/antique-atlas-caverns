@@ -29,17 +29,18 @@ import java.util.Map;
 import java.util.Set;
 
 public final class CavernsAtlas {
-	private static final int Y_DEBOUNCE_TICKS = 6;
-	private static final int MAX_READY_YS = 3;
+	private static final int BUCKET_SIZE = 4;
+	private static final int BACKGROUND_CURRENT_LIMIT = 16;
+	private static final int BACKGROUND_NEIGHBOR_LIMIT = 4;
+	private static final int MAX_READY_YS = 5;
 	private static final int MAX_PLAYER_Y_TEXTURES = 24;
+	private static final int[] NEIGHBOR_OFFSETS = {-4, 4, -8, 8};
+
 	private static final Map<WorldAtlasData, CaveAtlasData> DATA = new IdentityHashMap<>();
 	private static final AtlasModeCycle CYCLE = new AtlasModeCycle(CaveLayers.caveLayers());
 	private static final LinkedHashSet<Integer> READY_YS = new LinkedHashSet<>();
 	private static int activePlayerY = Integer.MIN_VALUE;
 	private static int targetPlayerY = Integer.MIN_VALUE;
-	private static int pendingPlayerY = Integer.MIN_VALUE;
-	private static int pendingStableTicks;
-	private static boolean atlasWasOpen;
 
 	private CavernsAtlas() {
 	}
@@ -56,8 +57,15 @@ public final class CavernsAtlas {
 		return CYCLE.current().layer();
 	}
 
+	/**
+	 * Representative Y of the bucket snapshot currently displayed for Caves at Y.
+	 */
 	public static int displayedPlayerY() {
 		return activePlayerY;
+	}
+
+	private static int bucketCenter(int playerY) {
+		return Math.floorDiv(playerY, BUCKET_SIZE) * BUCKET_SIZE + BUCKET_SIZE / 2;
 	}
 
 	public static boolean isSupported(@Nullable RegistryKey<World> dimension) {
@@ -148,10 +156,8 @@ public final class CavernsAtlas {
 			MinecraftClient client = MinecraftClient.getInstance();
 			if (client.world != null && client.player != null && dimension.equals(client.world.getRegistryKey())) {
 				CaveProfileScanner.queuePlayerArea(client.world, client.player.getChunkPos(), 2, true);
-				int playerY = client.player.getBlockY();
-				pendingPlayerY = playerY;
-				pendingStableTicks = Y_DEBOUNCE_TICKS;
-				requestPlayerY(data, summary, playerY);
+				// Activate a ready bucket immediately, or start/pause-free build using the atlas-open budget.
+				tickPlayerYBackground(client, null);
 			}
 		} else if (layer.selector() instanceof CaveLayer.AllDepths) {
 			data.ensureLayer(summary, layer);
@@ -161,47 +167,23 @@ public final class CavernsAtlas {
 		return true;
 	}
 
-	private static void requestPlayerY(@Nullable CaveAtlasData data, @Nullable WorldSummary summary, int y) {
-		if (data == null) return;
-		if (activePlayerY == y && targetPlayerY == Integer.MIN_VALUE) return;
-		if (READY_YS.contains(y)) {
-			if (targetPlayerY != Integer.MIN_VALUE && targetPlayerY != y && !READY_YS.contains(targetPlayerY)) {
-				data.dropPlayerY(targetPlayerY);
-			}
-			targetPlayerY = Integer.MIN_VALUE;
-			activatePlayerY(data, y);
-			return;
-		}
-		if (targetPlayerY == y) return;
-		if (targetPlayerY != Integer.MIN_VALUE && targetPlayerY != activePlayerY && !READY_YS.contains(targetPlayerY)) {
-			data.dropPlayerY(targetPlayerY);
-		}
-		targetPlayerY = y;
-		data.ensurePlayerY(summary, y);
-		retainKeepingCurrent(data);
-	}
-
 	private static void activatePlayerY(CaveAtlasData data, int y) {
 		activePlayerY = y;
 		READY_YS.remove(y);
 		READY_YS.add(y);
-		trimPlayerYCache(data);
+		trimPlayerYCache(data, y);
 	}
 
-	private static void finishPlayerY(CaveAtlasData data, int y) {
-		targetPlayerY = Integer.MIN_VALUE;
-		activatePlayerY(data, y);
-	}
-
-	private static Set<Integer> keepPlayerYs() {
+	private static Set<Integer> keepPlayerYs(int protectedY) {
 		Set<Integer> keep = new HashSet<>(READY_YS);
 		if (activePlayerY != Integer.MIN_VALUE) keep.add(activePlayerY);
 		if (targetPlayerY != Integer.MIN_VALUE) keep.add(targetPlayerY);
+		if (protectedY != Integer.MIN_VALUE) keep.add(protectedY);
 		return keep;
 	}
 
 	private static void retainKeepingCurrent(@Nullable CaveAtlasData data) {
-		Set<Integer> keep = keepPlayerYs();
+		Set<Integer> keep = keepPlayerYs(Integer.MIN_VALUE);
 		if (data != null) {
 			for (Integer candidate : new HashSet<>(READY_YS)) {
 				if (!keep.contains(candidate)) data.dropPlayerY(candidate);
@@ -210,13 +192,13 @@ public final class CavernsAtlas {
 		CaveMapRenderer.retainPlayerY(keep);
 	}
 
-	private static void trimPlayerYCache(@Nullable CaveAtlasData data) {
-		Set<Integer> keep = keepPlayerYs();
+	private static void trimPlayerYCache(@Nullable CaveAtlasData data, int protectedY) {
+		Set<Integer> keep = keepPlayerYs(protectedY);
 		CaveMapRenderer.retainPlayerY(keep);
 		while (READY_YS.size() > 1 && (READY_YS.size() > MAX_READY_YS || CaveMapRenderer.playerYTextureCount() > MAX_PLAYER_Y_TEXTURES)) {
 			Integer evict = null;
 			for (Integer candidate : READY_YS) {
-				if (candidate != activePlayerY && candidate != targetPlayerY) {
+				if (candidate != activePlayerY && candidate != targetPlayerY && candidate != protectedY) {
 					evict = candidate;
 					break;
 				}
@@ -229,24 +211,106 @@ public final class CavernsAtlas {
 		}
 	}
 
+	/**
+	 * Keeps the current Y bucket and its neighbours pre-baked in the background,
+	 * even while the atlas is closed. Switching to a ready bucket is instant.
+	 */
+	private static void tickPlayerYBackground(MinecraftClient client, @Nullable AtlasScreen screen) {
+		if (client.player == null || client.world == null) return;
+		RegistryKey<World> dimension = client.world.getRegistryKey();
+		if (!isSupported(dimension)) return;
+
+		WorldAtlasData atlasData = WorldAtlasData.getOrCreate(dimension);
+		CaveAtlasData data = data(atlasData);
+		data.touchDimension(dimension);
+		seedFromWorld(atlasData, data);
+		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
+
+		int desired = bucketCenter(client.player.getBlockY());
+		CaveLayer current = currentLayer();
+		boolean atlasOnPlayerY = screen != null && current != null
+			&& current.selector() instanceof CaveLayer.PlayerY
+			&& isEffective(screen.dim(), current);
+		int currentBudget = atlasOnPlayerY ? chunkLimit() : BACKGROUND_CURRENT_LIMIT;
+
+		boolean desiredReady;
+		if (READY_YS.contains(desired)) {
+			if (activePlayerY != desired) {
+				if (targetPlayerY != Integer.MIN_VALUE && targetPlayerY != desired && targetPlayerY != activePlayerY && !READY_YS.contains(targetPlayerY)) {
+					data.dropPlayerY(targetPlayerY);
+				}
+				targetPlayerY = Integer.MIN_VALUE;
+				activatePlayerY(data, desired);
+			}
+			desiredReady = true;
+		} else {
+			if (targetPlayerY != desired) {
+				if (targetPlayerY != Integer.MIN_VALUE && targetPlayerY != activePlayerY && !READY_YS.contains(targetPlayerY)) {
+					data.dropPlayerY(targetPlayerY);
+				}
+				targetPlayerY = desired;
+				retainKeepingCurrent(data);
+			}
+			if (!data.isPlayerYEnsured(desired)) {
+				data.ensurePlayerY(summary, desired);
+			}
+			data.tickPlayerY(summary, desired, currentBudget);
+			desiredReady = !data.isLoadingPlayerY(desired);
+			if (desiredReady) {
+				targetPlayerY = Integer.MIN_VALUE;
+				activatePlayerY(data, desired);
+			}
+		}
+
+		if (desiredReady) {
+			// Keep the active bucket fresh (new explored chunks / scanned profiles).
+			data.tickPlayerY(summary, desired, BACKGROUND_NEIGHBOR_LIMIT);
+
+			if (CaveMapRenderer.playerYTextureCount() < MAX_PLAYER_Y_TEXTURES - 2) {
+				for (int offset : NEIGHBOR_OFFSETS) {
+					int y = desired + offset;
+					if (READY_YS.contains(y) || y == activePlayerY || y == targetPlayerY) continue;
+					if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) break;
+					if (!data.isPlayerYEnsured(y)) {
+						data.ensurePlayerY(summary, y);
+					}
+					data.tickPlayerY(summary, y, BACKGROUND_NEIGHBOR_LIMIT);
+					if (!data.isLoadingPlayerY(y)) {
+						READY_YS.add(y);
+						trimPlayerYCache(data, y);
+						if (!READY_YS.contains(y)) break;
+					}
+				}
+			}
+		} else if (activePlayerY != Integer.MIN_VALUE && activePlayerY != desired) {
+			// Old complete bucket stays visible while the new one bakes; refresh it lightly.
+			data.tickPlayerY(summary, activePlayerY, BACKGROUND_NEIGHBOR_LIMIT);
+		}
+	}
+
 	public static void tick(MinecraftClient client) {
 		if (client.player == null || client.world == null) return;
 		ClientPlayNetworkHandler handler = client.getNetworkHandler();
 		if (handler == null) return;
-		if (!(client.currentScreen instanceof AtlasScreen screen)) {
-			atlasWasOpen = false;
+
+		AtlasScreen screen = client.currentScreen instanceof AtlasScreen atlasScreen ? atlasScreen : null;
+		tickPlayerYBackground(client, screen);
+
+		if (screen == null) {
+			CaveMapRenderer.uploadDirty();
 			return;
 		}
-		boolean justOpened = !atlasWasOpen;
-		atlasWasOpen = true;
 
 		CaveLayer layer = currentLayer();
 		RegistryKey<World> dimension = screen.dim();
-		int playerY = client.player.getBlockY();
 		boolean playerYLayer = layer != null && layer.selector() instanceof CaveLayer.PlayerY;
 		boolean effective = isEffective(dimension, layer);
-		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
+		if (playerYLayer && effective) {
+			CaveMapRenderer.uploadDirty();
+			return;
+		}
 
+		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
 		WorldAtlasData atlasData = null;
 		CaveAtlasData data = null;
 		if (layer != null) {
@@ -254,39 +318,6 @@ public final class CavernsAtlas {
 			data = data(atlasData);
 			data.touchDimension(dimension);
 			seedFromWorld(atlasData, data);
-		}
-
-		if (playerYLayer && effective && data != null) {
-			if (justOpened) {
-				CaveProfileScanner.queuePlayerArea(client.world, client.player.getChunkPos(), 2, true);
-				pendingPlayerY = playerY;
-				pendingStableTicks = Y_DEBOUNCE_TICKS;
-				requestPlayerY(data, summary, playerY);
-			} else {
-				if (playerY == pendingPlayerY) {
-					pendingStableTicks++;
-				} else {
-					pendingPlayerY = playerY;
-					pendingStableTicks = 0;
-				}
-				if (pendingStableTicks >= Y_DEBOUNCE_TICKS) {
-					requestPlayerY(data, summary, pendingPlayerY);
-				}
-			}
-			if (targetPlayerY != Integer.MIN_VALUE) {
-				if (!data.isPlayerYEnsured(targetPlayerY)) {
-					data.ensurePlayerY(summary, targetPlayerY);
-				}
-				data.tickPlayerY(summary, targetPlayerY, chunkLimit());
-				if (!data.isLoadingPlayerY(targetPlayerY)) {
-					finishPlayerY(data, targetPlayerY);
-				}
-			}
-			if (activePlayerY != Integer.MIN_VALUE && activePlayerY != targetPlayerY) {
-				data.tickPlayerY(summary, activePlayerY, chunkLimit());
-			}
-			CaveMapRenderer.uploadDirty();
-			return;
 		}
 
 		boolean allLayer = layer != null && layer.selector() instanceof CaveLayer.AllDepths;
@@ -311,9 +342,6 @@ public final class CavernsAtlas {
 		READY_YS.clear();
 		activePlayerY = Integer.MIN_VALUE;
 		targetPlayerY = Integer.MIN_VALUE;
-		pendingPlayerY = Integer.MIN_VALUE;
-		pendingStableTicks = 0;
-		atlasWasOpen = false;
 	}
 
 	private static @Nullable TileTexture emptyTile() {
