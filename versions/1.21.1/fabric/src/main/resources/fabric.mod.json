@@ -8,12 +8,19 @@
     "xhyrom"
   ],
   "license": "LGPL-3.0-or-later",
+  "icon": "assets/antique_atlas_caverns/icon.png",
   "environment": "client",
   "entrypoints": {
     "client": [
       "dev.xhyrom.caverns.fabric.CavernsFabricClient"
     ]
   },
+  "mixins": [
+    {
+      "config": "antique_atlas_caverns.mixins.json",
+      "environment": "client"
+    }
+  ],
   "depends": {
     "fabricloader": ">=0.16.14",
     "minecraft": "~1.21.1",

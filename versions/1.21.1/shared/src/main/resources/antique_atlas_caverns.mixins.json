@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.xhyrom.caverns.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "AtlasScreenMixin",
+    "WorldAtlasDataMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
