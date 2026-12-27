@@ -2,8 +2,10 @@ package dev.xhyrom.caverns.mixin;
 
 import dev.xhyrom.caverns.CavernsAtlas;
 import dev.xhyrom.caverns.WorldAtlasDataAccess;
+import folk.sisby.antique_atlas.AntiqueAtlas;
 import folk.sisby.antique_atlas.TileTexture;
 import folk.sisby.antique_atlas.WorldAtlasData;
+import folk.sisby.antique_atlas.gui.AtlasScreen;
 import folk.sisby.surveyor.WorldSummary;
 import folk.sisby.surveyor.util.RegionPos;
 import net.minecraft.client.MinecraftClient;
@@ -32,9 +34,22 @@ public abstract class WorldAtlasDataMixin implements WorldAtlasDataAccess {
 	)
 	private void caverns$getTile(ChunkPos pos, CallbackInfoReturnable<TileTexture> cir) {
 		WorldAtlasData self = (WorldAtlasData) (Object) this;
-		if (CavernsAtlas.shouldOverride(self)) {
+		if (CavernsAtlas.shouldOverride(self) && caverns$isAtlasRendering()) {
 			cir.setReturnValue(CavernsAtlas.visibleTile(self, pos));
 		}
+	}
+
+	/**
+	 * Cave tiles replace surface tiles only for Antique Atlas' own map views
+	 * (the open book or a hand-held atlas). Other readers, such as a minimap
+	 * HUD, still get the real explored surface tiles when the book is left on a
+	 * cave layer.
+	 */
+	private static boolean caverns$isAtlasRendering() {
+		MinecraftClient client = MinecraftClient.getInstance();
+		if (client.currentScreen instanceof AtlasScreen) return true;
+		if (client.player == null) return false;
+		return AntiqueAtlas.isHandheldAtlas(client.player.getMainHandStack()) || AntiqueAtlas.isHandheldAtlas(client.player.getOffHandStack());
 	}
 
 	@Inject(method = "onTerrainUpdated", at = @At("TAIL"))
