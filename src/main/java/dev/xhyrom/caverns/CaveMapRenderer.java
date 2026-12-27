@@ -2,6 +2,7 @@ package dev.xhyrom.caverns;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import dev.xhyrom.caverns.core.CaveLayer;
+import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.ChunkSliceProfile;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
 import folk.sisby.surveyor.WorldSummary;
@@ -50,10 +51,10 @@ public final class CaveMapRenderer {
 	private CaveMapRenderer() {
 	}
 
-	private record TextureKey(RegistryKey<World> dimension, String layerId, RegionPos region) {
+	private record TextureKey(RegistryKey<World> dimension, String layerId, RegionPos region, int playerY) {
 	}
 
-	private record RegionTexture(Identifier id, NativeImageBackedTexture texture, int playerY) {
+	private record RegionTexture(Identifier id, NativeImageBackedTexture texture) {
 	}
 
 	private record Cell(boolean unknown, boolean open, String blockId, String biomeId, byte fluid, int floorY, int distance) {
@@ -63,9 +64,10 @@ public final class CaveMapRenderer {
 
 	public static boolean bakeChunk(RegistryKey<World> dimension, @Nullable WorldSummary summary, CaveLayer layer, ChunkPos pos, int playerY) {
 		boolean playerYLayer = layer.selector() instanceof CaveLayer.PlayerY;
+		boolean profileLayer = playerYLayer || layer.selector() instanceof CaveLayer.AllDepths;
 		int yTag = playerYLayer ? playerY : Integer.MIN_VALUE;
 
-		if (playerYLayer) {
+		if (profileLayer) {
 			if (CaveSliceStore.getProfile(dimension, pos) == null) return false;
 		} else if (!(layer.selector() instanceof CaveLayer.Band band)) {
 			return false;
@@ -84,8 +86,8 @@ public final class CaveMapRenderer {
 		}
 
 		RegionPos regionPos = RegionPos.of(pos);
-		TextureKey key = new TextureKey(dimension, layer.id(), regionPos);
-		RegionTexture region = regionTexture(key, yTag);
+		TextureKey key = new TextureKey(dimension, layer.id(), regionPos, yTag);
+		RegionTexture region = regionTexture(key);
 		NativeImageBackedTexture texture = region.texture();
 		if (texture.getImage() == null) return false;
 
@@ -223,7 +225,7 @@ public final class CaveMapRenderer {
 				return Cell.UNKNOWN;
 			}
 
-			if (layer.selector() instanceof CaveLayer.PlayerY) {
+			if (layer.selector() instanceof CaveLayer.PlayerY || layer.selector() instanceof CaveLayer.AllDepths) {
 				long key = ChunkPos.toLong(chunkX, chunkZ);
 				ChunkSliceProfile profile;
 				if (missingProfiles.contains(key)) {
@@ -238,12 +240,27 @@ public final class CaveMapRenderer {
 					}
 					profiles.put(key, profile);
 				}
-				int range = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
-				ChunkSliceProfile.SpanMatch match = profile.matchNear(localX, localZ, playerY, range);
-				if (match == null) {
+				if (layer.selector() instanceof CaveLayer.PlayerY) {
+					int range = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
+					ChunkSliceProfile.SpanMatch match = profile.matchNear(localX, localZ, playerY, range);
+					if (match == null) {
+						return Cell.ROCK;
+					}
+					ChunkSliceProfile.Span span = match.span();
+					return new Cell(
+						false,
+						true,
+						profile.blocks()[span.block()],
+						profile.biomes()[span.biome()],
+						span.fluid(),
+						span.floorY(),
+						match.distance()
+					);
+				}
+				ChunkSliceProfile.Span span = profile.largestSpan(localX, localZ);
+				if (span == null) {
 					return Cell.ROCK;
 				}
-				ChunkSliceProfile.Span span = match.span();
 				return new Cell(
 					false,
 					true,
@@ -251,10 +268,9 @@ public final class CaveMapRenderer {
 					profile.biomes()[span.biome()],
 					span.fluid(),
 					span.floorY(),
-					match.distance()
+					0
 				);
 			}
-
 			CaveLayer.Band band = (CaveLayer.Band) layer.selector();
 			long key = ChunkPos.toLong(chunkX, chunkZ);
 			if (missingBandChunks.contains(key)) {
@@ -330,8 +346,8 @@ public final class CaveMapRenderer {
 
 		RegistryKey<World> dimension = screen.dim();
 		boolean playerYLayer = layer.selector() instanceof CaveLayer.PlayerY;
-		MinecraftClient client = MinecraftClient.getInstance();
-		int currentY = playerYLayer && client.player != null ? client.player.getBlockY() : Integer.MIN_VALUE;
+		int shownY = playerYLayer ? CavernsAtlas.displayedPlayerY() : Integer.MIN_VALUE;
+		if (playerYLayer && shownY == Integer.MIN_VALUE) return;
 		double pixelsPerBlock = screen.getPixelsPerBlock();
 		double regionSize = REGION_PIXELS * pixelsPerBlock;
 
@@ -341,8 +357,8 @@ public final class CaveMapRenderer {
 			for (Map.Entry<TextureKey, RegionTexture> entry : TEXTURES.entrySet()) {
 				TextureKey key = entry.getKey();
 				if (!key.dimension().equals(dimension) || !key.layerId().equals(layer.id())) continue;
+				if (playerYLayer && key.playerY() != shownY) continue;
 				RegionTexture regionTexture = entry.getValue();
-				if (playerYLayer && regionTexture.playerY() != currentY) continue;
 
 				RegionPos region = key.region();
 				double left = screen.worldXToScreenX(region.blockX()) - screen.getGuiX();
@@ -373,6 +389,25 @@ public final class CaveMapRenderer {
 		DIRTY.removeIf(key -> key.layerId().equals(layerId));
 	}
 
+	public static int playerYTextureCount() {
+		int count = 0;
+		for (TextureKey key : TEXTURES.keySet()) {
+			if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) count++;
+		}
+		return count;
+	}
+
+	public static void retainPlayerY(Set<Integer> keepYs) {
+		ArrayList<Map.Entry<TextureKey, RegionTexture>> entries = new ArrayList<>(TEXTURES.entrySet());
+		for (Map.Entry<TextureKey, RegionTexture> entry : entries) {
+			TextureKey key = entry.getKey();
+			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id()) || keepYs.contains(key.playerY())) continue;
+			MinecraftClient.getInstance().getTextureManager().destroyTexture(entry.getValue().id());
+			TEXTURES.remove(key);
+		}
+		DIRTY.removeIf(key -> key.layerId().equals(CaveLayers.PLAYER_Y.id()) && !keepYs.contains(key.playerY()));
+	}
+
 	public static void reset() {
 		for (RegionTexture region : TEXTURES.values()) {
 			MinecraftClient.getInstance().getTextureManager().destroyTexture(region.id());
@@ -381,17 +416,12 @@ public final class CaveMapRenderer {
 		DIRTY.clear();
 	}
 
-	private static RegionTexture regionTexture(TextureKey key, int playerY) {
-		RegionTexture existing = TEXTURES.get(key);
-		if (existing != null) {
-			if (existing.playerY() == playerY) return existing;
-			MinecraftClient.getInstance().getTextureManager().destroyTexture(existing.id());
-		}
-		NativeImageBackedTexture texture = new NativeImageBackedTexture(REGION_PIXELS, REGION_PIXELS, true);
-		Identifier id = MinecraftClient.getInstance().getTextureManager().registerDynamicTexture(TEXTURE_PREFIX, texture);
-		texture.setFilter(false, false);
-		RegionTexture created = new RegionTexture(id, texture, playerY);
-		TEXTURES.put(key, created);
-		return created;
+	private static RegionTexture regionTexture(TextureKey key) {
+		return TEXTURES.computeIfAbsent(key, ignored -> {
+			NativeImageBackedTexture texture = new NativeImageBackedTexture(REGION_PIXELS, REGION_PIXELS, true);
+			Identifier id = MinecraftClient.getInstance().getTextureManager().registerDynamicTexture(TEXTURE_PREFIX, texture);
+			texture.setFilter(false, false);
+			return new RegionTexture(id, texture);
+		});
 	}
 }

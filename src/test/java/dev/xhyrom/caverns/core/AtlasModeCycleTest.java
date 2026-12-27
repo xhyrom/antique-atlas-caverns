@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AtlasModeCycleTest {
 	@Test
-	void caveCycleIsSurfacePlayerYShallowDeepSurface() {
+	void caveCycleIsSurfacePlayerYAllShallowDeepSurface() {
 		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
 
 		assertTrue(cycle.current().isSurface());
@@ -23,6 +23,11 @@ class AtlasModeCycleTest {
 		assertEquals("player_y", player.id());
 		assertEquals(CaveLayers.PLAYER_Y, player.layer());
 		assertTrue(player.layer().selector() instanceof CaveLayer.PlayerY);
+
+		AtlasMode all = cycle.next();
+		assertEquals("all", all.id());
+		assertEquals(CaveLayers.ALL, all.layer());
+		assertTrue(all.layer().selector() instanceof CaveLayer.AllDepths);
 
 		assertEquals("shallow", cycle.next().id());
 		assertEquals(CaveLayers.SHALLOW, cycle.current().layer());
@@ -37,8 +42,9 @@ class AtlasModeCycleTest {
 		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
 
 		assertEquals("deep", cycle.previous().id());
-		assertEquals(3, cycle.index());
+		assertEquals(4, cycle.index());
 		assertEquals("shallow", cycle.previous().id());
+		assertEquals("all", cycle.previous().id());
 		assertEquals("player_y", cycle.previous().id());
 		assertTrue(cycle.previous().isSurface());
 	}
@@ -46,6 +52,7 @@ class AtlasModeCycleTest {
 	@Test
 	void resetReturnsToSurface() {
 		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
+		cycle.next();
 		cycle.next();
 		cycle.next();
 		cycle.next();
@@ -60,10 +67,11 @@ class AtlasModeCycleTest {
 	void modesAndTranslationKeysMatchLayers() {
 		AtlasModeCycle cycle = new AtlasModeCycle(CaveLayers.caveLayers());
 
-		assertEquals(List.of("surface", "player_y", "shallow", "deep"), cycle.modes().stream().map(AtlasMode::id).toList());
+		assertEquals(List.of("surface", "player_y", "all", "shallow", "deep"), cycle.modes().stream().map(AtlasMode::id).toList());
 		assertEquals("gui.antique_atlas_caverns.layer.player_y", cycle.modes().get(1).translationKey());
-		assertEquals("gui.antique_atlas_caverns.layer.shallow", cycle.modes().get(2).translationKey());
-		assertEquals("gui.antique_atlas_caverns.layer.deep", cycle.modes().get(3).translationKey());
+		assertEquals("gui.antique_atlas_caverns.layer.all", cycle.modes().get(2).translationKey());
+		assertEquals("gui.antique_atlas_caverns.layer.shallow", cycle.modes().get(3).translationKey());
+		assertEquals("gui.antique_atlas_caverns.layer.deep", cycle.modes().get(4).translationKey());
 	}
 
 	@Test

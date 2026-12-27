@@ -1,6 +1,7 @@
 package dev.xhyrom.caverns;
 
 import dev.xhyrom.caverns.core.CaveLayer;
+import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.CaveWorkQueue;
 import folk.sisby.surveyor.WorldSummary;
 import folk.sisby.surveyor.util.RegionPos;
@@ -18,10 +19,14 @@ import java.util.Set;
 
 public final class CaveAtlasData {
 	private final Set<ChunkPos> explored = new HashSet<>();
-	private final Set<String> ensuredLayers = new HashSet<>();
+	private final Set<String> ensuredKeys = new HashSet<>();
 	private final Map<String, CaveWorkQueue<ChunkPos>> queues = new HashMap<>();
 	private final Map<String, Set<ChunkPos>> baked = new HashMap<>();
 	private @Nullable RegistryKey<World> dimension;
+
+	public static String playerYKey(int y) {
+		return CaveLayers.PLAYER_Y.id() + ":" + y;
+	}
 
 	public void touchDimension(@Nullable RegistryKey<World> dimension) {
 		this.dimension = dimension;
@@ -38,8 +43,8 @@ public final class CaveAtlasData {
 	public void addExplored(Collection<ChunkPos> chunks) {
 		for (ChunkPos pos : chunks) {
 			if (explored.add(pos)) {
-				for (String layerId : new HashSet<>(ensuredLayers)) {
-					requeueAround(layerId, pos, true);
+				for (String key : new HashSet<>(ensuredKeys)) {
+					requeueAround(key, pos, true);
 				}
 			}
 		}
@@ -49,21 +54,46 @@ public final class CaveAtlasData {
 		touchDimension(summary.dimension());
 		for (ChunkPos pos : RegionPos.regionsToChunks(chunks)) {
 			if (!explored.contains(pos)) continue;
-			for (String layerId : new HashSet<>(ensuredLayers)) {
-				requeueAround(layerId, pos, true);
+			for (String key : new HashSet<>(ensuredKeys)) {
+				if (isProfileKey(key)) continue;
+				requeueAround(key, pos, true);
 			}
 		}
 	}
 
+	public void onProfileChanged(ChunkPos pos) {
+		for (String key : new HashSet<>(ensuredKeys)) {
+			if (isProfileKey(key)) {
+				requeueAround(key, pos, true);
+			}
+		}
+	}
+
+	private static boolean isProfileKey(String key) {
+		return key.equals(CaveLayers.ALL.id()) || key.startsWith(CaveLayers.PLAYER_Y.id() + ":");
+	}
+
 	public boolean isLayerEnsured(CaveLayer layer) {
-		return ensuredLayers.contains(layer.id());
+		return ensuredKeys.contains(layer.id());
+	}
+
+	public boolean isPlayerYEnsured(int y) {
+		return ensuredKeys.contains(playerYKey(y));
 	}
 
 	public void ensureLayer(@Nullable WorldSummary summary, CaveLayer layer) {
+		ensureKey(summary, layer.id());
+	}
+
+	public void ensurePlayerY(@Nullable WorldSummary summary, int y) {
+		ensureKey(summary, playerYKey(y));
+	}
+
+	private void ensureKey(@Nullable WorldSummary summary, String key) {
 		if (summary != null) touchDimension(summary.dimension());
-		ensuredLayers.add(layer.id());
-		Set<ChunkPos> done = baked.computeIfAbsent(layer.id(), ignored -> new HashSet<>());
-		CaveWorkQueue<ChunkPos> queue = queue(layer.id());
+		ensuredKeys.add(key);
+		Set<ChunkPos> done = baked.computeIfAbsent(key, ignored -> new HashSet<>());
+		CaveWorkQueue<ChunkPos> queue = queue(key);
 		for (ChunkPos pos : explored) {
 			if (!done.contains(pos)) {
 				queue.offer(pos);
@@ -71,20 +101,20 @@ public final class CaveAtlasData {
 		}
 	}
 
-	public void invalidateLayer(String layerId) {
-		ensuredLayers.remove(layerId);
-		queues.remove(layerId);
-		baked.remove(layerId);
+	public void invalidateLayer(String key) {
+		ensuredKeys.remove(key);
+		queues.remove(key);
+		baked.remove(key);
 	}
 
-	public void requeueAround(CaveLayer layer, ChunkPos center) {
-		requeueAround(layer.id(), center, true);
+	public void dropPlayerY(int y) {
+		invalidateLayer(playerYKey(y));
 	}
 
-	private void requeueAround(String layerId, ChunkPos center, boolean includeCenter) {
-		if (!ensuredLayers.contains(layerId)) return;
-		CaveWorkQueue<ChunkPos> queue = queue(layerId);
-		Set<ChunkPos> done = baked.computeIfAbsent(layerId, ignored -> new HashSet<>());
+	private void requeueAround(String key, ChunkPos center, boolean includeCenter) {
+		if (!ensuredKeys.contains(key)) return;
+		CaveWorkQueue<ChunkPos> queue = queue(key);
+		Set<ChunkPos> done = baked.computeIfAbsent(key, ignored -> new HashSet<>());
 		for (int dx = -1; dx <= 1; dx++) {
 			for (int dz = -1; dz <= 1; dz++) {
 				if (dx == 0 && dz == 0 && !includeCenter) continue;
@@ -97,13 +127,21 @@ public final class CaveAtlasData {
 		}
 	}
 
-	public void tick(@Nullable WorldSummary summary, CaveLayer layer, int limit, int playerY) {
+	public void tick(@Nullable WorldSummary summary, CaveLayer layer, int limit) {
+		tickKey(summary, layer.id(), layer, limit, 0);
+	}
+
+	public void tickPlayerY(@Nullable WorldSummary summary, int y, int limit) {
+		tickKey(summary, playerYKey(y), CaveLayers.PLAYER_Y, limit, y);
+	}
+
+	private void tickKey(@Nullable WorldSummary summary, String key, CaveLayer layer, int limit, int playerY) {
 		if (summary != null) touchDimension(summary.dimension());
-		CaveWorkQueue<ChunkPos> queue = queues.get(layer.id());
+		CaveWorkQueue<ChunkPos> queue = queues.get(key);
 		if (queue == null) return;
 		RegistryKey<World> dim = dimension;
 		if (dim == null) return;
-		Set<ChunkPos> done = baked.computeIfAbsent(layer.id(), ignored -> new HashSet<>());
+		Set<ChunkPos> done = baked.computeIfAbsent(key, ignored -> new HashSet<>());
 		for (int i = 0; i < limit; i++) {
 			ChunkPos pos = queue.poll();
 			if (pos == null) break;
@@ -114,11 +152,19 @@ public final class CaveAtlasData {
 	}
 
 	public boolean isLoading(CaveLayer layer) {
-		CaveWorkQueue<ChunkPos> queue = queues.get(layer.id());
+		return isLoadingKey(layer.id());
+	}
+
+	public boolean isLoadingPlayerY(int y) {
+		return isLoadingKey(playerYKey(y));
+	}
+
+	private boolean isLoadingKey(String key) {
+		CaveWorkQueue<ChunkPos> queue = queues.get(key);
 		return queue != null && queue.isLoading();
 	}
 
-	private CaveWorkQueue<ChunkPos> queue(String layerId) {
-		return queues.computeIfAbsent(layerId, ignored -> new CaveWorkQueue<>());
+	private CaveWorkQueue<ChunkPos> queue(String key) {
+		return queues.computeIfAbsent(key, ignored -> new CaveWorkQueue<>());
 	}
 }

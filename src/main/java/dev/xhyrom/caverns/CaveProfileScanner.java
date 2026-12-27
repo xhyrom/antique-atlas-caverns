@@ -101,17 +101,21 @@ public final class CaveProfileScanner {
 
 		RegistryKey<World> dimension = world.getRegistryKey();
 		if (!dimension.equals(lastDimension)) {
-			HIGH.clear();
-			NORMAL.clear();
-			PENDING.clear();
+			// Keep already-queued CHUNK_LOAD work on first world join; only clear
+			// stale entries when actually changing dimension.
+			if (lastDimension != null) {
+				HIGH.clear();
+				NORMAL.clear();
+				PENDING.clear();
+			}
 			lastDimension = dimension;
 			lastAtlasOpen = false;
-			queuePlayerArea(world, client.player.getChunkPos(), 1, true);
+			queuePlayerArea(world, client.player.getChunkPos(), 2, true);
 		}
 
 		boolean atlasOpen = client.currentScreen instanceof AtlasScreen;
 		if (atlasOpen && !lastAtlasOpen) {
-			queuePlayerArea(world, client.player.getChunkPos(), 1, true);
+			queuePlayerArea(world, client.player.getChunkPos(), 2, true);
 		}
 		lastAtlasOpen = atlasOpen;
 

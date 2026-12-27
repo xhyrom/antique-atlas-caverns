@@ -9,13 +9,16 @@ public record CaveLayer(String id, String translationKey, Selector selector) {
 		Objects.requireNonNull(selector, "selector");
 	}
 
-	public sealed interface Selector permits BelowSurface, Band, PlayerY {
+	public sealed interface Selector permits BelowSurface, Band, PlayerY, AllDepths {
 	}
 
 	public record BelowSurface() implements Selector {
 	}
 
 	public record PlayerY() implements Selector {
+	}
+
+	public record AllDepths() implements Selector {
 	}
 
 	public record Band(int minY, int maxY) implements Selector {

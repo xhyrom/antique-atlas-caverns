@@ -58,6 +58,19 @@ public final class ChunkSliceProfile {
 	public record SpanMatch(Span span, int distance) {
 	}
 
+	public Span largestSpan(int x, int z) {
+		Span best = null;
+		int bestHeight = -1;
+		for (Span span : column(x, z)) {
+			int height = span.ceilingY() - span.floorY() - 1;
+			if (height > bestHeight) {
+				best = span;
+				bestHeight = height;
+			}
+		}
+		return best;
+	}
+
 	/**
 	 * Finds the closest cave span whose standable feet levels are within
 	 * {@code range} blocks of {@code feetY}. Distance is measured from the

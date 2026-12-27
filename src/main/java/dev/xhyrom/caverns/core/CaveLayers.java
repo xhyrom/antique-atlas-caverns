@@ -13,6 +13,11 @@ public final class CaveLayers {
 		"gui.antique_atlas_caverns.layer.player_y",
 		new CaveLayer.PlayerY()
 	);
+	public static final CaveLayer ALL = new CaveLayer(
+		"all",
+		"gui.antique_atlas_caverns.layer.all",
+		new CaveLayer.AllDepths()
+	);
 	public static final CaveLayer SHALLOW = new CaveLayer(
 		"shallow",
 		"gui.antique_atlas_caverns.layer.shallow",
@@ -26,7 +31,7 @@ public final class CaveLayers {
 
 	private static final List<CaveLayer> PHASE_ONE = List.of(UNDER_SURFACE);
 	private static final List<CaveLayer> PHASE_TWO = List.of(SHALLOW, DEEP);
-	private static final List<CaveLayer> CAVE_LAYERS = List.of(PLAYER_Y, SHALLOW, DEEP);
+	private static final List<CaveLayer> CAVE_LAYERS = List.of(PLAYER_Y, ALL, SHALLOW, DEEP);
 
 	private CaveLayers() {
 	}

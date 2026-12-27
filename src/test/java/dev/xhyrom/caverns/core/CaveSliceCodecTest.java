@@ -126,6 +126,17 @@ class CaveSliceCodecTest {
 	}
 
 	@Test
+	void largestSpanPicksTheTallestOpenSpan() {
+		ChunkSliceProfile profile = sampleProfile();
+
+		ChunkSliceProfile.Span largest = profile.largestSpan(0, 0);
+		assertNotNull(largest);
+		assertEquals((short) -50, largest.floorY());
+		assertEquals((short) -45, largest.ceilingY());
+		assertNull(profile.largestSpan(1, 1));
+	}
+
+	@Test
 	void matchNearIgnoresEmptyColumnsAndRespectsFluid() {
 		ChunkSliceProfile profile = sampleProfile();
 
