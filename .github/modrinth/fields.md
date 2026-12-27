@@ -40,10 +40,9 @@
 
 The Gradle `publishMods` plugin reads credentials from Gradle properties (`~/.gradle/gradle.properties`) or environment variables:
 
+- Project IDs are configured in `build.gradle.kts`: Modrinth `AWP04rBQ` (`antique-atlas-caverns`), CurseForge `1910448`
 - `modrinth.token` / `MODRINTH_TOKEN` — Modrinth personal access token with `project:write` permission
-- `modrinth.projectId` / `MODRINTH_PROJECT_ID` — the ID of the Modrinth project after it is created
 - `curseforge.token` / `CURSEFORGE_TOKEN` — CurseForge API token
-- `curseforge.projectId` / `CURSEFORGE_PROJECT_ID` — the numeric project ID after the CurseForge project is created
 - `github.token` / `GITHUB_TOKEN` / `GH_TOKEN` — GitHub token with contents write access for the GitHub release
 
 Then run:
