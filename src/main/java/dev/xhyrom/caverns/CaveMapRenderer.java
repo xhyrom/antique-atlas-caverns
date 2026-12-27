@@ -4,7 +4,9 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import dev.xhyrom.caverns.core.CaveLayer;
 import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.ChunkSliceProfile;
+import folk.sisby.antique_atlas.gui.AtlasRenderer;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
+import folk.sisby.antique_atlas.util.DrawBatcher;
 import folk.sisby.surveyor.WorldSummary;
 import folk.sisby.surveyor.terrain.ChunkSummary;
 import folk.sisby.surveyor.terrain.LayerSummary;
@@ -345,19 +347,19 @@ public final class CaveMapRenderer {
 		if (layer == null || !CavernsAtlas.isEffective(screen.dim(), layer)) return;
 
 		RegistryKey<World> dimension = screen.dim();
-		boolean playerYLayer = layer.selector() instanceof CaveLayer.PlayerY;
-		int shownY = playerYLayer ? CavernsAtlas.displayedPlayerY() : Integer.MIN_VALUE;
-		if (playerYLayer && shownY == Integer.MIN_VALUE) return;
+		if (layer.selector() instanceof CaveLayer.PlayerY) {
+			drawPlayerY(screen, context, dimension, layer.id());
+			return;
+		}
+
 		double pixelsPerBlock = screen.getPixelsPerBlock();
 		double regionSize = REGION_PIXELS * pixelsPerBlock;
-
 		RenderSystem.enableBlend();
 		RenderSystem.defaultBlendFunc();
 		try {
 			for (Map.Entry<TextureKey, RegionTexture> entry : TEXTURES.entrySet()) {
 				TextureKey key = entry.getKey();
 				if (!key.dimension().equals(dimension) || !key.layerId().equals(layer.id())) continue;
-				if (playerYLayer && key.playerY() != shownY) continue;
 				RegionTexture regionTexture = entry.getValue();
 
 				RegionPos region = key.region();
@@ -379,6 +381,55 @@ public final class CaveMapRenderer {
 		}
 	}
 
+	private static void drawPlayerY(AtlasScreen screen, DrawContext context, RegistryKey<World> dimension, String layerId) {
+		int shownY = CavernsAtlas.displayedPlayerY(dimension);
+		if (shownY == Integer.MIN_VALUE) return;
+
+		double pixelsPerBlock = screen.getPixelsPerBlock();
+		double regionSize = REGION_PIXELS * pixelsPerBlock;
+		float progress = CavernsAtlas.playerYTransitionProgress();
+		int previousY = CavernsAtlas.previousPlayerY(dimension);
+
+		RenderSystem.enableBlend();
+		RenderSystem.defaultBlendFunc();
+		try {
+			if (previousY != Integer.MIN_VALUE && progress < 1.0F) {
+				drawPlayerYSnapshot(screen, context, dimension, layerId, previousY, 1.0F - progress, pixelsPerBlock, regionSize);
+				drawPlayerYSnapshot(screen, context, dimension, layerId, shownY, progress, pixelsPerBlock, regionSize);
+			} else {
+				drawPlayerYSnapshot(screen, context, dimension, layerId, shownY, 1.0F, pixelsPerBlock, regionSize);
+			}
+		} finally {
+			RenderSystem.disableBlend();
+		}
+	}
+
+	private static void drawPlayerYSnapshot(AtlasScreen screen, DrawContext context, RegistryKey<World> dimension, String layerId,
+											int y, float alpha, double pixelsPerBlock, double regionSize) {
+		if (alpha <= 0.001F) return;
+		int alphaInt = Math.max(0, Math.min(255, Math.round(alpha * 255.0F)));
+		int argb = (alphaInt << 24) | 0x00FFFFFF;
+		for (Map.Entry<TextureKey, RegionTexture> entry : TEXTURES.entrySet()) {
+			TextureKey key = entry.getKey();
+			if (!key.dimension().equals(dimension) || !key.layerId().equals(layerId) || key.playerY() != y) continue;
+
+			RegionPos region = key.region();
+			double left = screen.worldXToScreenX(region.blockX()) - screen.getGuiX();
+			double top = screen.worldZToScreenY(region.blockZ()) - screen.getGuiY();
+			if (left > screen.mapWidth() + 8 || top > screen.mapHeight() + 8 || left + regionSize < -8 || top + regionSize < -8) {
+				continue;
+			}
+
+			MatrixStack matrices = context.getMatrices();
+			matrices.push();
+			matrices.translate(left, top, 0.0);
+			matrices.scale((float) pixelsPerBlock, (float) pixelsPerBlock, 1.0F);
+			DrawBatcher.drawSingle(matrices, null, entry.getValue().id(), REGION_PIXELS, REGION_PIXELS, AtlasRenderer.MAX_LIGHT,
+				0, 0, 0.0F, REGION_PIXELS, REGION_PIXELS, 0, 0, REGION_PIXELS, REGION_PIXELS, argb, true);
+			matrices.pop();
+		}
+	}
+
 	public static void invalidateLayer(String layerId) {
 		ArrayList<Map.Entry<TextureKey, RegionTexture>> entries = new ArrayList<>(TEXTURES.entrySet());
 		for (Map.Entry<TextureKey, RegionTexture> entry : entries) {
@@ -397,15 +448,21 @@ public final class CaveMapRenderer {
 		return count;
 	}
 
-	public static void retainPlayerY(Set<Integer> keepYs) {
+	public static void retainPlayerY(Map<RegistryKey<World>, Set<Integer>> keepByDimension) {
 		ArrayList<Map.Entry<TextureKey, RegionTexture>> entries = new ArrayList<>(TEXTURES.entrySet());
 		for (Map.Entry<TextureKey, RegionTexture> entry : entries) {
 			TextureKey key = entry.getKey();
-			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id()) || keepYs.contains(key.playerY())) continue;
+			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id())) continue;
+			Set<Integer> keep = keepByDimension.get(key.dimension());
+			if (keep != null && keep.contains(key.playerY())) continue;
 			MinecraftClient.getInstance().getTextureManager().destroyTexture(entry.getValue().id());
 			TEXTURES.remove(key);
 		}
-		DIRTY.removeIf(key -> key.layerId().equals(CaveLayers.PLAYER_Y.id()) && !keepYs.contains(key.playerY()));
+		DIRTY.removeIf(key -> {
+			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id())) return false;
+			Set<Integer> keep = keepByDimension.get(key.dimension());
+			return keep == null || !keep.contains(key.playerY());
+		});
 	}
 
 	public static void reset() {

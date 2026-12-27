@@ -22,6 +22,7 @@ import net.minecraft.world.World;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -32,17 +33,23 @@ public final class CavernsAtlas {
 	private static final int BUCKET_SIZE = 4;
 	private static final int BACKGROUND_CURRENT_LIMIT = 16;
 	private static final int BACKGROUND_NEIGHBOR_LIMIT = 4;
-	private static final int MAX_READY_YS = 5;
+	private static final int MAX_READY_SNAPSHOTS = 5;
 	private static final int MAX_PLAYER_Y_TEXTURES = 24;
 	private static final int[] NEIGHBOR_OFFSETS = {-4, 4, -8, 8};
+	private static final long TRANSITION_NANOS = 350_000_000L;
 
 	private static final Map<WorldAtlasData, CaveAtlasData> DATA = new IdentityHashMap<>();
 	private static final AtlasModeCycle CYCLE = new AtlasModeCycle(CaveLayers.caveLayers());
-	private static final LinkedHashSet<Integer> READY_YS = new LinkedHashSet<>();
-	private static int activePlayerY = Integer.MIN_VALUE;
-	private static int targetPlayerY = Integer.MIN_VALUE;
+	private static final LinkedHashSet<SnapshotKey> READY = new LinkedHashSet<>();
+	private static @Nullable SnapshotKey activeSnapshot;
+	private static @Nullable SnapshotKey previousSnapshot;
+	private static @Nullable SnapshotKey targetSnapshot;
+	private static long transitionStartNanos;
 
 	private CavernsAtlas() {
+	}
+
+	private record SnapshotKey(RegistryKey<World> dimension, int y) {
 	}
 
 	public static boolean isCaveViewActive() {
@@ -57,11 +64,22 @@ public final class CavernsAtlas {
 		return CYCLE.current().layer();
 	}
 
-	/**
-	 * Representative Y of the bucket snapshot currently displayed for Caves at Y.
-	 */
-	public static int displayedPlayerY() {
-		return activePlayerY;
+	public static int displayedPlayerY(RegistryKey<World> dimension) {
+		return activeSnapshot != null && activeSnapshot.dimension().equals(dimension) ? activeSnapshot.y() : Integer.MIN_VALUE;
+	}
+
+	public static int previousPlayerY(RegistryKey<World> dimension) {
+		if (previousSnapshot != null && transitionStartNanos > 0L && previousSnapshot.dimension().equals(dimension)) {
+			return previousSnapshot.y();
+		}
+		return Integer.MIN_VALUE;
+	}
+
+	public static float playerYTransitionProgress() {
+		if (transitionStartNanos <= 0L) return 1.0F;
+		long elapsed = System.nanoTime() - transitionStartNanos;
+		if (elapsed >= TRANSITION_NANOS) return 1.0F;
+		return Math.max(0.0F, Math.min(1.0F, (float) elapsed / (float) TRANSITION_NANOS));
 	}
 
 	private static int bucketCenter(int playerY) {
@@ -73,12 +91,7 @@ public final class CavernsAtlas {
 	}
 
 	public static boolean isEffective(@Nullable RegistryKey<World> dimension, @Nullable CaveLayer layer) {
-		if (layer == null || !isSupported(dimension)) return false;
-		if (layer.selector() instanceof CaveLayer.PlayerY || layer.selector() instanceof CaveLayer.AllDepths) {
-			MinecraftClient client = MinecraftClient.getInstance();
-			return client.world != null && dimension.equals(client.world.getRegistryKey());
-		}
-		return true;
+		return layer != null && isSupported(dimension);
 	}
 
 	public static boolean isExplored(RegistryKey<World> dimension, ChunkPos pos) {
@@ -135,8 +148,10 @@ public final class CavernsAtlas {
 		CaveAtlasData data = DATA.get(atlasData);
 		if (layer == null || data == null) return false;
 		if (layer.selector() instanceof CaveLayer.PlayerY) {
-			boolean loadingTarget = targetPlayerY != Integer.MIN_VALUE && data.isLoadingPlayerY(targetPlayerY);
-			boolean loadingActive = activePlayerY != Integer.MIN_VALUE && data.isLoadingPlayerY(activePlayerY);
+			RegistryKey<World> dim = data.dimension();
+			if (dim == null) return false;
+			boolean loadingTarget = targetSnapshot != null && targetSnapshot.dimension().equals(dim) && data.isLoadingPlayerY(targetSnapshot.y());
+			boolean loadingActive = activeSnapshot != null && activeSnapshot.dimension().equals(dim) && data.isLoadingPlayerY(activeSnapshot.y());
 			return loadingTarget || loadingActive;
 		}
 		return data.isLoading(layer);
@@ -154,10 +169,12 @@ public final class CavernsAtlas {
 		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
 		if (layer.selector() instanceof CaveLayer.PlayerY) {
 			MinecraftClient client = MinecraftClient.getInstance();
-			if (client.world != null && client.player != null && dimension.equals(client.world.getRegistryKey())) {
-				CaveProfileScanner.queuePlayerArea(client.world, client.player.getChunkPos(), 2, true);
-				// Activate a ready bucket immediately, or start/pause-free build using the atlas-open budget.
-				tickPlayerYBackground(client, null);
+			if (client.world != null && client.player != null) {
+				if (dimension.equals(client.world.getRegistryKey())) {
+					CaveProfileScanner.queuePlayerArea(client.world, client.player.getChunkPos(), 2, true);
+				}
+				// Works for any configured dimension, even when viewing a different dimension than the player stands in.
+				tickPlayerYForDimension(client, dimension, client.player.getBlockY(), true, chunkLimit(), true);
 			}
 		} else if (layer.selector() instanceof CaveLayer.AllDepths) {
 			data.ensureLayer(summary, layer);
@@ -167,124 +184,138 @@ public final class CavernsAtlas {
 		return true;
 	}
 
-	private static void activatePlayerY(CaveAtlasData data, int y) {
-		activePlayerY = y;
-		READY_YS.remove(y);
-		READY_YS.add(y);
-		trimPlayerYCache(data, y);
+	private static void dropSnapshot(@Nullable SnapshotKey key) {
+		if (key == null) return;
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(key.dimension());
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		if (data != null) data.dropPlayerY(key.y());
 	}
 
-	private static Set<Integer> keepPlayerYs(int protectedY) {
-		Set<Integer> keep = new HashSet<>(READY_YS);
-		if (activePlayerY != Integer.MIN_VALUE) keep.add(activePlayerY);
-		if (targetPlayerY != Integer.MIN_VALUE) keep.add(targetPlayerY);
-		if (protectedY != Integer.MIN_VALUE) keep.add(protectedY);
+	private static void activateSnapshot(CaveAtlasData data, SnapshotKey key) {
+		if (!key.equals(activeSnapshot)) {
+			previousSnapshot = activeSnapshot;
+			transitionStartNanos = System.nanoTime();
+		}
+		activeSnapshot = key;
+		READY.remove(key);
+		READY.add(key);
+		trimCache(data, key);
+	}
+
+	private static Map<RegistryKey<World>, Set<Integer>> keepMap(@Nullable SnapshotKey protectedKey) {
+		Map<RegistryKey<World>, Set<Integer>> keep = new HashMap<>();
+		for (SnapshotKey key : READY) keep.computeIfAbsent(key.dimension(), k -> new HashSet<>()).add(key.y());
+		addKeep(keep, activeSnapshot);
+		addKeep(keep, targetSnapshot);
+		addKeep(keep, protectedKey);
+		if (previousSnapshot != null && transitionStartNanos > 0L) addKeep(keep, previousSnapshot);
 		return keep;
 	}
 
-	private static void retainKeepingCurrent(@Nullable CaveAtlasData data) {
-		Set<Integer> keep = keepPlayerYs(Integer.MIN_VALUE);
-		if (data != null) {
-			for (Integer candidate : new HashSet<>(READY_YS)) {
-				if (!keep.contains(candidate)) data.dropPlayerY(candidate);
-			}
-		}
-		CaveMapRenderer.retainPlayerY(keep);
+	private static void addKeep(Map<RegistryKey<World>, Set<Integer>> keep, @Nullable SnapshotKey key) {
+		if (key != null) keep.computeIfAbsent(key.dimension(), k -> new HashSet<>()).add(key.y());
 	}
 
-	private static void trimPlayerYCache(@Nullable CaveAtlasData data, int protectedY) {
-		Set<Integer> keep = keepPlayerYs(protectedY);
+	private static void trimCache(@Nullable CaveAtlasData contextData, @Nullable SnapshotKey protectedKey) {
+		Map<RegistryKey<World>, Set<Integer>> keep = keepMap(protectedKey);
 		CaveMapRenderer.retainPlayerY(keep);
-		while (READY_YS.size() > 1 && (READY_YS.size() > MAX_READY_YS || CaveMapRenderer.playerYTextureCount() > MAX_PLAYER_Y_TEXTURES)) {
-			Integer evict = null;
-			for (Integer candidate : READY_YS) {
-				if (candidate != activePlayerY && candidate != targetPlayerY && candidate != protectedY) {
-					evict = candidate;
-					break;
-				}
+		while (READY.size() > 1 && (READY.size() > MAX_READY_SNAPSHOTS || CaveMapRenderer.playerYTextureCount() > MAX_PLAYER_Y_TEXTURES)) {
+			SnapshotKey evict = null;
+			for (SnapshotKey candidate : READY) {
+				if (candidate.equals(activeSnapshot) || candidate.equals(targetSnapshot) || candidate.equals(protectedKey)) continue;
+				if (previousSnapshot != null && transitionStartNanos > 0L && candidate.equals(previousSnapshot)) continue;
+				evict = candidate;
+				break;
 			}
 			if (evict == null) break;
-			READY_YS.remove(evict);
-			keep.remove(evict);
-			if (data != null) data.dropPlayerY(evict);
+			READY.remove(evict);
+			dropSnapshot(evict);
+			keep = keepMap(protectedKey);
 			CaveMapRenderer.retainPlayerY(keep);
 		}
 	}
 
 	/**
-	 * Keeps the current Y bucket and its neighbours pre-baked in the background,
-	 * even while the atlas is closed. Switching to a ready bucket is instant.
+	 * Keeps one dimension's Y bucket and its neighbours pre-baked. When
+	 * {@code activateDesired} is true, the desired bucket becomes the displayed
+	 * one once ready (with a crossfade from the previous displayed bucket).
 	 */
-	private static void tickPlayerYBackground(MinecraftClient client, @Nullable AtlasScreen screen) {
-		if (client.player == null || client.world == null) return;
-		RegistryKey<World> dimension = client.world.getRegistryKey();
-		if (!isSupported(dimension)) return;
-
+	private static void tickPlayerYForDimension(MinecraftClient client, RegistryKey<World> dimension, int playerY,
+												boolean activateDesired, int currentBudget, boolean prefetchNeighbors) {
 		WorldAtlasData atlasData = WorldAtlasData.getOrCreate(dimension);
 		CaveAtlasData data = data(atlasData);
 		data.touchDimension(dimension);
 		seedFromWorld(atlasData, data);
 		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
 
-		int desired = bucketCenter(client.player.getBlockY());
-		CaveLayer current = currentLayer();
-		boolean atlasOnPlayerY = screen != null && current != null
-			&& current.selector() instanceof CaveLayer.PlayerY
-			&& isEffective(screen.dim(), current);
-		int currentBudget = atlasOnPlayerY ? chunkLimit() : BACKGROUND_CURRENT_LIMIT;
-
+		SnapshotKey desired = new SnapshotKey(dimension, bucketCenter(playerY));
 		boolean desiredReady;
-		if (READY_YS.contains(desired)) {
-			if (activePlayerY != desired) {
-				if (targetPlayerY != Integer.MIN_VALUE && targetPlayerY != desired && targetPlayerY != activePlayerY && !READY_YS.contains(targetPlayerY)) {
-					data.dropPlayerY(targetPlayerY);
+		if (READY.contains(desired)) {
+			if (activateDesired && !desired.equals(activeSnapshot)) {
+				if (targetSnapshot != null && !targetSnapshot.equals(desired) && !targetSnapshot.equals(activeSnapshot) && !READY.contains(targetSnapshot)) {
+					dropSnapshot(targetSnapshot);
 				}
-				targetPlayerY = Integer.MIN_VALUE;
-				activatePlayerY(data, desired);
+				targetSnapshot = null;
+				activateSnapshot(data, desired);
 			}
+			data.tickPlayerY(summary, desired.y(), currentBudget);
 			desiredReady = true;
 		} else {
-			if (targetPlayerY != desired) {
-				if (targetPlayerY != Integer.MIN_VALUE && targetPlayerY != activePlayerY && !READY_YS.contains(targetPlayerY)) {
-					data.dropPlayerY(targetPlayerY);
+			if (activateDesired && !desired.equals(targetSnapshot)) {
+				if (targetSnapshot != null && !targetSnapshot.equals(activeSnapshot) && !READY.contains(targetSnapshot)) {
+					dropSnapshot(targetSnapshot);
 				}
-				targetPlayerY = desired;
-				retainKeepingCurrent(data);
+				targetSnapshot = desired;
+				CaveMapRenderer.retainPlayerY(keepMap(null));
 			}
-			if (!data.isPlayerYEnsured(desired)) {
-				data.ensurePlayerY(summary, desired);
+			if (!data.isPlayerYEnsured(desired.y())) {
+				data.ensurePlayerY(summary, desired.y());
 			}
-			data.tickPlayerY(summary, desired, currentBudget);
-			desiredReady = !data.isLoadingPlayerY(desired);
+			data.tickPlayerY(summary, desired.y(), currentBudget);
+			desiredReady = !data.isLoadingPlayerY(desired.y());
 			if (desiredReady) {
-				targetPlayerY = Integer.MIN_VALUE;
-				activatePlayerY(data, desired);
+				READY.add(desired);
+				if (activateDesired) {
+					targetSnapshot = null;
+					activateSnapshot(data, desired);
+				} else if (!desired.equals(activeSnapshot)) {
+					trimCache(data, desired);
+				}
 			}
 		}
 
-		if (desiredReady) {
-			// Keep the active bucket fresh (new explored chunks / scanned profiles).
-			data.tickPlayerY(summary, desired, BACKGROUND_NEIGHBOR_LIMIT);
-
-			if (CaveMapRenderer.playerYTextureCount() < MAX_PLAYER_Y_TEXTURES - 2) {
-				for (int offset : NEIGHBOR_OFFSETS) {
-					int y = desired + offset;
-					if (READY_YS.contains(y) || y == activePlayerY || y == targetPlayerY) continue;
-					if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) break;
-					if (!data.isPlayerYEnsured(y)) {
-						data.ensurePlayerY(summary, y);
-					}
-					data.tickPlayerY(summary, y, BACKGROUND_NEIGHBOR_LIMIT);
-					if (!data.isLoadingPlayerY(y)) {
-						READY_YS.add(y);
-						trimPlayerYCache(data, y);
-						if (!READY_YS.contains(y)) break;
-					}
-				}
+		if (!desiredReady) {
+			if (activeSnapshot != null && activeSnapshot.dimension().equals(dimension) && !activeSnapshot.equals(desired)) {
+				data.tickPlayerY(summary, activeSnapshot.y(), BACKGROUND_NEIGHBOR_LIMIT);
 			}
-		} else if (activePlayerY != Integer.MIN_VALUE && activePlayerY != desired) {
-			// Old complete bucket stays visible while the new one bakes; refresh it lightly.
-			data.tickPlayerY(summary, activePlayerY, BACKGROUND_NEIGHBOR_LIMIT);
+			return;
+		}
+
+		if (!prefetchNeighbors) return;
+		if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) return;
+		for (int offset : NEIGHBOR_OFFSETS) {
+			SnapshotKey neighbor = new SnapshotKey(dimension, desired.y() + offset);
+			if (READY.contains(neighbor) || neighbor.equals(activeSnapshot) || neighbor.equals(targetSnapshot)) continue;
+			if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) break;
+			if (!data.isPlayerYEnsured(neighbor.y())) {
+				data.ensurePlayerY(summary, neighbor.y());
+			}
+			data.tickPlayerY(summary, neighbor.y(), BACKGROUND_NEIGHBOR_LIMIT);
+			if (!data.isLoadingPlayerY(neighbor.y())) {
+				READY.add(neighbor);
+				trimCache(data, neighbor);
+				if (!READY.contains(neighbor)) break;
+			}
+		}
+	}
+
+	private static void finishTransitionIfDone(MinecraftClient client) {
+		if (transitionStartNanos <= 0L || System.nanoTime() - transitionStartNanos < TRANSITION_NANOS) return;
+		transitionStartNanos = 0L;
+		previousSnapshot = null;
+		if (activeSnapshot != null) {
+			WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(activeSnapshot.dimension());
+			trimCache(atlasData == null ? null : DATA.get(atlasData), activeSnapshot);
 		}
 	}
 
@@ -292,20 +323,35 @@ public final class CavernsAtlas {
 		if (client.player == null || client.world == null) return;
 		ClientPlayNetworkHandler handler = client.getNetworkHandler();
 		if (handler == null) return;
+		finishTransitionIfDone(client);
 
 		AtlasScreen screen = client.currentScreen instanceof AtlasScreen atlasScreen ? atlasScreen : null;
-		tickPlayerYBackground(client, screen);
+		CaveLayer layer = currentLayer();
+		RegistryKey<World> playerDim = client.world.getRegistryKey();
+		int playerY = client.player.getBlockY();
+		boolean viewingPlayerYHere = screen != null && layer != null
+			&& layer.selector() instanceof CaveLayer.PlayerY
+			&& screen.dim().equals(playerDim) && isEffective(screen.dim(), layer);
+
+		if (viewingPlayerYHere) {
+			tickPlayerYForDimension(client, playerDim, playerY, true, chunkLimit(), true);
+		} else {
+			// Keep the player's own dimension pre-baked in the background, even when viewing another dimension.
+			tickPlayerYForDimension(client, playerDim, playerY, screen == null, BACKGROUND_CURRENT_LIMIT, true);
+		}
 
 		if (screen == null) {
 			CaveMapRenderer.uploadDirty();
 			return;
 		}
 
-		CaveLayer layer = currentLayer();
 		RegistryKey<World> dimension = screen.dim();
-		boolean playerYLayer = layer != null && layer.selector() instanceof CaveLayer.PlayerY;
 		boolean effective = isEffective(dimension, layer);
+		boolean playerYLayer = layer != null && layer.selector() instanceof CaveLayer.PlayerY;
 		if (playerYLayer && effective) {
+			if (!dimension.equals(playerDim)) {
+				tickPlayerYForDimension(client, dimension, playerY, true, chunkLimit(), true);
+			}
 			CaveMapRenderer.uploadDirty();
 			return;
 		}
@@ -339,9 +385,11 @@ public final class CavernsAtlas {
 		CYCLE.reset();
 		DATA.clear();
 		CaveMapRenderer.reset();
-		READY_YS.clear();
-		activePlayerY = Integer.MIN_VALUE;
-		targetPlayerY = Integer.MIN_VALUE;
+		READY.clear();
+		activeSnapshot = null;
+		previousSnapshot = null;
+		targetSnapshot = null;
+		transitionStartNanos = 0L;
 	}
 
 	private static @Nullable TileTexture emptyTile() {

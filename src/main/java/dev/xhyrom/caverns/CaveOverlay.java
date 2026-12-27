@@ -2,6 +2,7 @@ package dev.xhyrom.caverns;
 
 import dev.xhyrom.caverns.core.AtlasMode;
 import dev.xhyrom.caverns.core.CaveLayer;
+import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.CurrentBinding;
 import folk.sisby.antique_atlas.gui.AtlasOverlay;
 import folk.sisby.antique_atlas.gui.AtlasRenderer;
@@ -14,24 +15,41 @@ import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
 import net.minecraft.util.DyeColor;
 import net.minecraft.util.Identifier;
+import org.jetbrains.annotations.Nullable;
 
 public final class CaveOverlay implements AtlasOverlay {
-	private static final Identifier ICON = Caverns.id("textures/gui/icons/cave.png");
+	private static final Identifier SURFACE_ICON = Caverns.id("textures/gui/icons/surface.png");
+	private static final Identifier PLAYER_Y_ICON = Caverns.id("textures/gui/icons/player_y.png");
+	private static final Identifier ALL_ICON = Caverns.id("textures/gui/icons/all.png");
+	private static final Identifier SHALLOW_ICON = Caverns.id("textures/gui/icons/shallow.png");
+	private static final Identifier DEEP_ICON = Caverns.id("textures/gui/icons/deep.png");
+	private static final Identifier CAVE_ICON = Caverns.id("textures/gui/icons/cave.png");
 	private static final Text TITLE = Text.translatable("gui.antique_atlas_caverns.cave_view");
-	private static final Text UNAVAILABLE = Text.translatable("gui.antique_atlas_caverns.cave_view_unavailable");
 	private static final int BADGE_TEXT_COLOR = 0xFFFFD37A;
 	private static final int BADGE_BACKGROUND = 0xB02B1A12;
 
 	private final CurrentBinding<AtlasScreen, BookmarkButton> buttons = new CurrentBinding<>();
 
+	private static Identifier iconFor(@Nullable CaveLayer layer) {
+		if (layer == null) return SURFACE_ICON;
+		if (layer.selector() instanceof CaveLayer.PlayerY) return PLAYER_Y_ICON;
+		if (layer.selector() instanceof CaveLayer.AllDepths) return ALL_ICON;
+		if (CaveLayers.SHALLOW.id().equals(layer.id())) return SHALLOW_ICON;
+		if (CaveLayers.DEEP.id().equals(layer.id())) return DEEP_ICON;
+		return CAVE_ICON;
+	}
+
 	@Override
 	public void onScreenInit(AtlasScreen screen) {
-		BookmarkButton button = new BookmarkButton(TITLE, ICON, DyeColor.ORANGE.getEntityColor(), null, 12, 12, false, false);
+		BookmarkButton button = new BookmarkButton(TITLE, iconFor(CavernsAtlas.currentLayer()), DyeColor.ORANGE.getEntityColor(), null, 12, 12, false, false);
+		button.isClipped = !CavernsAtlas.isSupported(screen.dim());
 		button.addListener(ignored -> {
 			if (CavernsAtlas.toggle(screen.dim())) {
 				MinecraftClient.getInstance().getSoundManager().play(PositionedSoundInstance.master(SoundEvents.ITEM_BOOK_PAGE_TURN, 1.0F));
 			}
-			button.setSelected(CavernsAtlas.isEffective(screen.dim(), CavernsAtlas.currentLayer()));
+			CaveLayer layer = CavernsAtlas.currentLayer();
+			button.setIconTexture(iconFor(layer));
+			button.setSelected(CavernsAtlas.isEffective(screen.dim(), layer));
 		});
 		screen.addChild(button);
 		screen.offsetSideButton(button);
@@ -48,11 +66,15 @@ public final class CaveOverlay implements AtlasOverlay {
 
 		BookmarkButton button = buttons.get(screen);
 		if (button != null) {
-			button.setSelected(active && effective);
-			button.setTitle(supported ? TITLE : UNAVAILABLE);
+			button.isClipped = !supported;
+			if (supported) {
+				button.setSelected(active && effective);
+				button.setIconTexture(iconFor(layer));
+				button.setTitle(TITLE);
+			}
 		}
 
-		if (!active || !effective) return;
+		if (!supported || !active || !effective) return;
 
 		CaveMapRenderer.draw(screen, context.context());
 
