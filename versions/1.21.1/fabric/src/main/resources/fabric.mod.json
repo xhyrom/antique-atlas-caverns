@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "antique_atlas_caverns",
+  "version": "${version}",
+  "name": "Antique Atlas: Caverns",
+  "description": "Cave view for Antique Atlas 4, built from existing Surveyor terrain layers.",
+  "authors": [
+    "xhyrom"
+  ],
+  "license": "LGPL-3.0-or-later",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.xhyrom.caverns.fabric.CavernsFabricClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.14",
+    "minecraft": "~1.21.1",
+    "java": ">=17",
+    "fabric-api": "*",
+    "antique_atlas": ">=3.1.2",
+    "surveyor": ">=1.1.2"
+  }
+}
