@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src=".github/logo.png" alt="Antique Atlas: Caverns thumbnail" width="420">
+  <img src=".github/logo.png" alt="Antique Atlas 4: Caverns" width="720">
 </h1>
 
 <div align="center">
