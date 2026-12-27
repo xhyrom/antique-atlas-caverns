@@ -10,7 +10,7 @@
 - **Loaders:** Fabric, Quilt
 - **Minecraft versions:** 1.21.1
 - **Icon:** `.github/icon-512.png`
-- **Description:** `MODRINTH.md`
+- **Description:** copy `README.md` and replace the relative `.github/...` image paths with `https://raw.githubusercontent.com/xhyrom/antique-atlas-caverns/develop/.github/...` URLs, or upload the gallery images and use those
 - **Changelog:** `CHANGELOG.md` (top section for 0.1.0)
 - **Required dependencies:** `antique-atlas-4`, `surveyor`, `fabric-api`
 - **Optional dependencies:** none
@@ -51,4 +51,4 @@ Then run:
 
 `publishMods` publishes the remapped jar to Modrinth and creates a GitHub release tagged `v0.1.0`.
 
-> The description uses `raw.githubusercontent.com` image URLs. The repository must be public, or upload the gallery images separately and replace the image URLs in `MODRINTH.md` before pasting it.
+> If you paste the README description with `raw.githubusercontent.com` image URLs, the repository must be public, or upload the gallery images separately and use their Modrinth CDN URLs instead.
