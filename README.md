@@ -43,6 +43,14 @@ Waypoints, player pins, zooming, panning and the book frame keep working in cave
 
 When you are on the surface, **Caves at Y** is mostly blank parchment with sparse rock flecks. Dig or fly down into a cave and the ink layout appears at your level.
 
+## With Antique Atlas: Glimpse
+
+If [Antique Atlas: Glimpse](https://github.com/xhyrom/antique-atlas-glimpse) is installed, its minimap HUD switches to **Caves at Y** automatically while you are under a solid roof underground, with a `Caves at Y <y>` badge, and returns to the surface map when you are back outside. This works whichever layer the book is showing. Turn it off with `autoCaves = false` in Glimpse's config.
+
+<p align="center">
+  <img src=".github/screenshots/hud-caves.png" alt="Glimpse HUD showing Caves at Y -31 underground" width="300">
+</p>
+
 ## Supported versions
 
 | Minecraft | Fabric | Quilt | NeoForge / Forge |
@@ -52,7 +60,7 @@ When you are on the surface, **Caves at Y** is mostly blank parchment with spars
 
 Antique Atlas 4 itself is a Fabric mod, so Caverns is **Fabric-only** too. On NeoForge and Forge, install [Connector](https://modrinth.com/mod/connector) and [Forgified Fabric API](https://modrinth.com/mod/forgified-fabric-api) and use the Fabric jar, exactly as you would for Antique Atlas 4. The Connector route has not been separately tested yet.
 
-Required mods: [Antique Atlas 4](https://modrinth.com/mod/antique-atlas-4), [Surveyor](https://modrinth.com/mod/surveyor), [Fabric API](https://modrinth.com/mod/fabric-api) (plus Connector and FFAPI on NeoForge/Forge).
+Required mods: [Antique Atlas 4](https://modrinth.com/mod/antique-atlas-4), [Surveyor](https://modrinth.com/mod/surveyor), [Fabric API](https://modrinth.com/mod/fabric-api) (plus Connector and FFAPI on NeoForge/Forge). Optional: [Antique Atlas: Glimpse](https://github.com/xhyrom/antique-atlas-glimpse) for the HUD cave layer.
 
 ## Licensing + Credit
 
