@@ -430,6 +430,50 @@ public final class CaveMapRenderer {
 		}
 	}
 
+	/**
+	 * Draws the active player-Y snapshot in world base pixels (1 px per block,
+	 * +Z down) so a HUD can draw it under its own map transform. The caller is
+	 * responsible for blending state and clipping.
+	 */
+	public static void drawPlayerYWorld(DrawContext context, RegistryKey<World> dimension) {
+		int shownY = CavernsAtlas.displayedPlayerY(dimension);
+		if (shownY == Integer.MIN_VALUE) return;
+
+		float progress = CavernsAtlas.playerYTransitionProgress();
+		int previousY = CavernsAtlas.previousPlayerY(dimension);
+		String layerId = CaveLayers.PLAYER_Y.id();
+		RenderSystem.enableBlend();
+		RenderSystem.defaultBlendFunc();
+		try {
+			if (previousY != Integer.MIN_VALUE && progress < 1.0F) {
+				drawPlayerYSnapshotWorld(context, dimension, layerId, previousY, 1.0F - progress);
+				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, progress);
+			} else {
+				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, 1.0F);
+			}
+		} finally {
+			RenderSystem.disableBlend();
+		}
+	}
+
+	private static void drawPlayerYSnapshotWorld(DrawContext context, RegistryKey<World> dimension, String layerId, int y, float alpha) {
+		if (alpha <= 0.001F) return;
+		int alphaInt = Math.max(0, Math.min(255, Math.round(alpha * 255.0F)));
+		int argb = (alphaInt << 24) | 0x00FFFFFF;
+		MatrixStack matrices = context.getMatrices();
+		for (Map.Entry<TextureKey, RegionTexture> entry : TEXTURES.entrySet()) {
+			TextureKey key = entry.getKey();
+			if (!key.dimension().equals(dimension) || !key.layerId().equals(layerId) || key.playerY() != y) continue;
+
+			RegionPos region = key.region();
+			matrices.push();
+			matrices.translate(region.blockX(), region.blockZ(), 0.0);
+			DrawBatcher.drawSingle(matrices, null, entry.getValue().id(), REGION_PIXELS, REGION_PIXELS, AtlasRenderer.MAX_LIGHT,
+				0, 0, 0.0F, REGION_PIXELS, REGION_PIXELS, 0, 0, REGION_PIXELS, REGION_PIXELS, argb, true);
+			matrices.pop();
+		}
+	}
+
 	public static void invalidateLayer(String layerId) {
 		ArrayList<Map.Entry<TextureKey, RegionTexture>> entries = new ArrayList<>(TEXTURES.entrySet());
 		for (Map.Entry<TextureKey, RegionTexture> entry : entries) {
