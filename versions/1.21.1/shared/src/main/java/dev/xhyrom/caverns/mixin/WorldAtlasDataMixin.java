@@ -5,6 +5,7 @@ import folk.sisby.antique_atlas.TileTexture;
 import folk.sisby.antique_atlas.WorldAtlasData;
 import folk.sisby.surveyor.WorldSummary;
 import folk.sisby.surveyor.util.RegionPos;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.util.math.ChunkPos;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -13,6 +14,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.Map;
 
 @Mixin(WorldAtlasData.class)
@@ -31,7 +33,12 @@ public abstract class WorldAtlasDataMixin {
 
 	@Inject(method = "onTerrainUpdated", at = @At("TAIL"))
 	private void caverns$onTerrainUpdated(WorldSummary summary, Map<RegionPos, BitSet> chunks, CallbackInfo ci) {
-		CavernsAtlas.onTerrainUpdated((WorldAtlasData) (Object) this, summary, chunks);
+		// Surveyor can fire this from the integrated server thread; our cache and
+		// coordinator are client-thread owned, so snapshot and hop onto the client thread.
+		Map<RegionPos, BitSet> snapshot = new HashMap<>();
+		chunks.forEach((region, bits) -> snapshot.put(region, (BitSet) bits.clone()));
+		WorldAtlasData self = (WorldAtlasData) (Object) this;
+		MinecraftClient.getInstance().execute(() -> CavernsAtlas.onTerrainUpdated(self, summary, snapshot));
 	}
 
 	@Inject(method = "isLoading", at = @At("RETURN"), cancellable = true)

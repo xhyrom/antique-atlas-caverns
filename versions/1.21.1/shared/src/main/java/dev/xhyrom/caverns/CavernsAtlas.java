@@ -3,6 +3,7 @@ package dev.xhyrom.caverns;
 import dev.xhyrom.caverns.core.AtlasMode;
 import dev.xhyrom.caverns.core.AtlasModeCycle;
 import dev.xhyrom.caverns.core.CaveLayers;
+import dev.xhyrom.caverns.core.CaveTickPolicy;
 import folk.sisby.antique_atlas.AntiqueAtlas;
 import folk.sisby.antique_atlas.AntiqueAtlasConfig;
 import folk.sisby.antique_atlas.TileTexture;
@@ -96,8 +97,16 @@ public final class CavernsAtlas {
 			if (summary == null) continue;
 			CaveAtlasData data = data(WorldAtlasData.getOrCreate(summary.dimension()));
 			data.touchDimension(summary.dimension());
-			if (!isCaveViewActive() || !isSupported(summary.dimension()) || !data.isInitialized()) continue;
-			if (summary.terrain() == null) continue;
+			CaveTickPolicy.Action action = CaveTickPolicy.plan(
+				isCaveViewActive(),
+				isSupported(summary.dimension()),
+				summary.terrain() != null,
+				data.isInitialized()
+			);
+			if (action == CaveTickPolicy.Action.SKIP) continue;
+			if (action == CaveTickPolicy.Action.INITIALIZE_AND_TICK) {
+				data.ensureInitialized(summary);
+			}
 			data.tick(summary, CavernsConfig.INSTANCE.caveChunkTickLimit);
 		}
 	}

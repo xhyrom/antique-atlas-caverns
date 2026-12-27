@@ -1,6 +1,7 @@
 package dev.xhyrom.caverns;
 
 import dev.xhyrom.caverns.core.CaveLayers;
+import dev.xhyrom.caverns.core.CaveWorkQueue;
 import folk.sisby.surveyor.WorldSummary;
 import folk.sisby.surveyor.terrain.WorldTerrain;
 import folk.sisby.surveyor.util.RegionPos;
@@ -12,15 +13,10 @@ import org.jetbrains.annotations.Nullable;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.Queue;
 
 public final class CaveAtlasData {
 	private final Map<ChunkPos, CaveTileResult> tiles = new HashMap<>();
-	private final Set<ChunkPos> queued = ConcurrentHashMap.newKeySet();
-	private final Queue<ChunkPos> queue = new ConcurrentLinkedQueue<>();
+	private final CaveWorkQueue<ChunkPos> queue = new CaveWorkQueue<>();
 	private boolean initialized;
 	private @Nullable RegistryKey<World> dimension;
 
@@ -41,7 +37,7 @@ public final class CaveAtlasData {
 		if (!initialized) return;
 		for (ChunkPos pos : RegionPos.regionsToChunks(chunks)) {
 			if (!tiles.containsKey(pos)) {
-				enqueue(pos);
+				queue.offer(pos);
 			}
 		}
 	}
@@ -53,7 +49,7 @@ public final class CaveAtlasData {
 		if (terrain == null) return;
 		for (ChunkPos pos : RegionPos.regionsToChunks(terrain.bitSet(null))) {
 			if (!tiles.containsKey(pos)) {
-				enqueue(pos);
+				queue.offer(pos);
 			}
 		}
 	}
@@ -64,17 +60,10 @@ public final class CaveAtlasData {
 		for (int i = 0; i < limit; i++) {
 			ChunkPos pos = queue.poll();
 			if (pos == null) break;
-			queued.remove(pos);
 			CaveTileResult result = CaveTiling.build(summary, pos, CaveLayers.UNDER_SURFACE);
 			if (result != null) {
 				tiles.put(pos, result);
 			}
-		}
-	}
-
-	private void enqueue(ChunkPos pos) {
-		if (queued.add(pos)) {
-			queue.add(pos);
 		}
 	}
 
@@ -83,6 +72,6 @@ public final class CaveAtlasData {
 	}
 
 	public boolean isLoading() {
-		return !queue.isEmpty();
+		return queue.isLoading();
 	}
 }

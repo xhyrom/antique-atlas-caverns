@@ -1,5 +1,6 @@
 package dev.xhyrom.caverns;
 
+import dev.xhyrom.caverns.core.CurrentBinding;
 import folk.sisby.antique_atlas.gui.AtlasOverlay;
 import folk.sisby.antique_atlas.gui.AtlasRenderer;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
@@ -11,9 +12,6 @@ import net.minecraft.text.Text;
 import net.minecraft.util.DyeColor;
 import net.minecraft.util.Identifier;
 
-import java.util.Map;
-import java.util.WeakHashMap;
-
 public final class CaveOverlay implements AtlasOverlay {
 	private static final Identifier ICON = Caverns.id("textures/gui/icons/cave.png");
 	private static final Text TITLE = Text.translatable("gui.antique_atlas_caverns.cave_view");
@@ -21,7 +19,7 @@ public final class CaveOverlay implements AtlasOverlay {
 	private static final Text BADGE = Text.translatable("gui.antique_atlas_caverns.mode.caves");
 	private static final int BADGE_COLOR = 0xFFFFD37A;
 
-	private final Map<AtlasScreen, BookmarkButton> buttons = new WeakHashMap<>();
+	private final CurrentBinding<AtlasScreen, BookmarkButton> buttons = new CurrentBinding<>();
 
 	@Override
 	public void onScreenInit(AtlasScreen screen) {
@@ -34,7 +32,7 @@ public final class CaveOverlay implements AtlasOverlay {
 		});
 		screen.addChild(button);
 		screen.offsetSideButton(button);
-		buttons.put(screen, button);
+		buttons.bind(screen, button);
 	}
 
 	@Override
