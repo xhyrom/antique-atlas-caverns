@@ -1,9 +1,10 @@
 {
   "key.antique_atlas_caverns.category": "Antique Atlas: Caverns",
-  "key.antique_atlas_caverns.toggle_cave": "Toggle Cave View",
+  "key.antique_atlas_caverns.toggle_cave": "Cycle Cave Layers",
   "gui.antique_atlas_caverns.cave_view": "Cave view",
   "gui.antique_atlas_caverns.cave_view_unavailable": "Cave view is unavailable in this dimension",
-  "gui.antique_atlas_caverns.mode.caves": "Caves",
-  "gui.antique_atlas_caverns.mode.surface": "Surface",
+  "gui.antique_atlas_caverns.layer.surface": "Surface",
+  "gui.antique_atlas_caverns.layer.shallow": "Shallow caves · Y 1–61",
+  "gui.antique_atlas_caverns.layer.deep": "Deep caves · Y -63–0",
   "gui.antique_atlas_caverns.layer.under_surface": "Caves"
 }

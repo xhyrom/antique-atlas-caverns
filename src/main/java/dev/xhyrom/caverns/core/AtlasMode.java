@@ -6,7 +6,7 @@ import java.util.List;
 
 public record AtlasMode(String id, String translationKey, CaveLayer layer) {
 	public static final String SURFACE_ID = "surface";
-	public static final String SURFACE_TRANSLATION_KEY = "gui.antique_atlas_caverns.mode.surface";
+	public static final String SURFACE_TRANSLATION_KEY = "gui.antique_atlas_caverns.layer.surface";
 
 	public AtlasMode {
 		if (SURFACE_ID.equals(id) != (layer == null)) {

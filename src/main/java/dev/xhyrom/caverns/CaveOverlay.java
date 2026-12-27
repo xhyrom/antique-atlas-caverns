@@ -1,11 +1,13 @@
 package dev.xhyrom.caverns;
 
+import dev.xhyrom.caverns.core.AtlasMode;
 import dev.xhyrom.caverns.core.CurrentBinding;
 import folk.sisby.antique_atlas.gui.AtlasOverlay;
 import folk.sisby.antique_atlas.gui.AtlasRenderer;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
 import folk.sisby.antique_atlas.gui.BookmarkButton;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.sound.PositionedSoundInstance;
 import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
@@ -16,8 +18,8 @@ public final class CaveOverlay implements AtlasOverlay {
 	private static final Identifier ICON = Caverns.id("textures/gui/icons/cave.png");
 	private static final Text TITLE = Text.translatable("gui.antique_atlas_caverns.cave_view");
 	private static final Text UNAVAILABLE = Text.translatable("gui.antique_atlas_caverns.cave_view_unavailable");
-	private static final Text BADGE = Text.translatable("gui.antique_atlas_caverns.mode.caves");
-	private static final int BADGE_COLOR = 0xFFFFD37A;
+	private static final int BADGE_TEXT_COLOR = 0xFFFFD37A;
+	private static final int BADGE_BACKGROUND = 0xA6000000;
 
 	private final CurrentBinding<AtlasScreen, BookmarkButton> buttons = new CurrentBinding<>();
 
@@ -47,15 +49,18 @@ public final class CaveOverlay implements AtlasOverlay {
 			button.setTitle(supported ? TITLE : UNAVAILABLE);
 		}
 
-		if (active) {
-			context.context().drawText(
-				MinecraftClient.getInstance().textRenderer,
-				BADGE,
-				AtlasRenderer.MAP_BORDER_WIDTH + 4,
-				AtlasRenderer.MAP_BORDER_HEIGHT + 4,
-				BADGE_COLOR,
-				true
-			);
-		}
+		if (!active) return;
+
+		CaveMapRenderer.draw(screen, context.context());
+
+		AtlasMode mode = CavernsAtlas.currentMode();
+		Text label = Text.translatable(mode.translationKey());
+		TextRenderer textRenderer = MinecraftClient.getInstance().textRenderer;
+		int x = AtlasRenderer.MAP_BORDER_WIDTH + 6;
+		int y = AtlasRenderer.MAP_BORDER_HEIGHT + 6;
+		int width = textRenderer.getWidth(label);
+		int height = textRenderer.fontHeight;
+		context.context().fill(x - 4, y - 3, x + width + 4, y + height + 3, BADGE_BACKGROUND);
+		context.context().drawText(textRenderer, label, x, y, BADGE_TEXT_COLOR, true);
 	}
 }

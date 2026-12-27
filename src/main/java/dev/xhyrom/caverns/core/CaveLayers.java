@@ -8,13 +8,28 @@ public final class CaveLayers {
 		"gui.antique_atlas_caverns.layer.under_surface",
 		new CaveLayer.BelowSurface()
 	);
+	public static final CaveLayer SHALLOW = new CaveLayer(
+		"shallow",
+		"gui.antique_atlas_caverns.layer.shallow",
+		new CaveLayer.Band(1, 61)
+	);
+	public static final CaveLayer DEEP = new CaveLayer(
+		"deep",
+		"gui.antique_atlas_caverns.layer.deep",
+		new CaveLayer.Band(-63, 0)
+	);
 
 	private static final List<CaveLayer> PHASE_ONE = List.of(UNDER_SURFACE);
+	private static final List<CaveLayer> PHASE_TWO = List.of(SHALLOW, DEEP);
 
 	private CaveLayers() {
 	}
 
 	public static List<CaveLayer> phaseOne() {
 		return PHASE_ONE;
+	}
+
+	public static List<CaveLayer> phaseTwo() {
+		return PHASE_TWO;
 	}
 }

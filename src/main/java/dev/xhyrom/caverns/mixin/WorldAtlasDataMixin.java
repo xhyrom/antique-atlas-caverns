@@ -1,6 +1,7 @@
 package dev.xhyrom.caverns.mixin;
 
 import dev.xhyrom.caverns.CavernsAtlas;
+import dev.xhyrom.caverns.WorldAtlasDataAccess;
 import folk.sisby.antique_atlas.TileTexture;
 import folk.sisby.antique_atlas.WorldAtlasData;
 import folk.sisby.surveyor.WorldSummary;
@@ -8,6 +9,7 @@ import folk.sisby.surveyor.util.RegionPos;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.util.math.ChunkPos;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -18,7 +20,11 @@ import java.util.HashMap;
 import java.util.Map;
 
 @Mixin(WorldAtlasData.class)
-public abstract class WorldAtlasDataMixin {
+public abstract class WorldAtlasDataMixin implements WorldAtlasDataAccess {
+	@Accessor("biomeTiles")
+	@Override
+	public abstract Map<ChunkPos, TileTexture> caverns$getBiomeTiles();
+
 	@Inject(
 		method = "getTile(Lnet/minecraft/util/math/ChunkPos;)Lfolk/sisby/antique_atlas/TileTexture;",
 		at = @At("HEAD"),
@@ -33,8 +39,8 @@ public abstract class WorldAtlasDataMixin {
 
 	@Inject(method = "onTerrainUpdated", at = @At("TAIL"))
 	private void caverns$onTerrainUpdated(WorldSummary summary, Map<RegionPos, BitSet> chunks, CallbackInfo ci) {
-		// Surveyor can fire this from the integrated server thread; our cache and
-		// coordinator are client-thread owned, so snapshot and hop onto the client thread.
+		// Surveyor can fire this from the integrated server thread; our state is
+		// client-thread owned, so snapshot and hop onto the client thread.
 		Map<RegionPos, BitSet> snapshot = new HashMap<>();
 		chunks.forEach((region, bits) -> snapshot.put(region, (BitSet) bits.clone()));
 		WorldAtlasData self = (WorldAtlasData) (Object) this;

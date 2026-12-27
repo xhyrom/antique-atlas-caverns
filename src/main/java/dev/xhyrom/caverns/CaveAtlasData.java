@@ -1,9 +1,8 @@
 package dev.xhyrom.caverns;
 
-import dev.xhyrom.caverns.core.CaveLayers;
+import dev.xhyrom.caverns.core.CaveLayer;
 import dev.xhyrom.caverns.core.CaveWorkQueue;
 import folk.sisby.surveyor.WorldSummary;
-import folk.sisby.surveyor.terrain.WorldTerrain;
 import folk.sisby.surveyor.util.RegionPos;
 import net.minecraft.registry.RegistryKey;
 import net.minecraft.util.math.ChunkPos;
@@ -11,13 +10,17 @@ import net.minecraft.world.World;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 public final class CaveAtlasData {
-	private final Map<ChunkPos, CaveTileResult> tiles = new HashMap<>();
-	private final CaveWorkQueue<ChunkPos> queue = new CaveWorkQueue<>();
-	private boolean initialized;
+	private final Set<ChunkPos> explored = new HashSet<>();
+	private final Set<String> ensuredLayers = new HashSet<>();
+	private final Map<String, CaveWorkQueue<ChunkPos>> queues = new HashMap<>();
+	private final Map<String, Set<ChunkPos>> baked = new HashMap<>();
 	private @Nullable RegistryKey<World> dimension;
 
 	public void touchDimension(@Nullable RegistryKey<World> dimension) {
@@ -28,50 +31,66 @@ public final class CaveAtlasData {
 		return dimension;
 	}
 
-	public boolean isInitialized() {
-		return initialized;
+	public Set<ChunkPos> explored() {
+		return explored;
+	}
+
+	public void addExplored(Collection<ChunkPos> chunks) {
+		for (ChunkPos pos : chunks) {
+			if (explored.add(pos)) {
+				for (String layerId : ensuredLayers) {
+					queue(layerId).offer(pos);
+				}
+			}
+		}
 	}
 
 	public void onTerrainUpdated(WorldSummary summary, Map<RegionPos, BitSet> chunks) {
 		touchDimension(summary.dimension());
-		if (!initialized) return;
 		for (ChunkPos pos : RegionPos.regionsToChunks(chunks)) {
-			if (!tiles.containsKey(pos)) {
+			if (!explored.contains(pos)) continue;
+			for (String layerId : ensuredLayers) {
+				queue(layerId).offer(pos);
+			}
+		}
+	}
+
+	public boolean isLayerEnsured(CaveLayer layer) {
+		return ensuredLayers.contains(layer.id());
+	}
+
+	public void ensureLayer(WorldSummary summary, CaveLayer layer) {
+		touchDimension(summary.dimension());
+		ensuredLayers.add(layer.id());
+		Set<ChunkPos> done = baked.computeIfAbsent(layer.id(), ignored -> new HashSet<>());
+		CaveWorkQueue<ChunkPos> queue = queue(layer.id());
+		for (ChunkPos pos : explored) {
+			if (!done.contains(pos)) {
 				queue.offer(pos);
 			}
 		}
 	}
 
-	public void ensureInitialized(WorldSummary summary) {
+	public void tick(WorldSummary summary, CaveLayer layer, int limit) {
 		touchDimension(summary.dimension());
-		initialized = true;
-		WorldTerrain terrain = summary.terrain();
-		if (terrain == null) return;
-		for (ChunkPos pos : RegionPos.regionsToChunks(terrain.bitSet(null))) {
-			if (!tiles.containsKey(pos)) {
-				queue.offer(pos);
-			}
-		}
-	}
-
-	public void tick(WorldSummary summary, int limit) {
-		touchDimension(summary.dimension());
-		if (!initialized) return;
+		CaveWorkQueue<ChunkPos> queue = queues.get(layer.id());
+		if (queue == null) return;
+		Set<ChunkPos> done = baked.computeIfAbsent(layer.id(), ignored -> new HashSet<>());
 		for (int i = 0; i < limit; i++) {
 			ChunkPos pos = queue.poll();
 			if (pos == null) break;
-			CaveTileResult result = CaveTiling.build(summary, pos, CaveLayers.UNDER_SURFACE);
-			if (result != null) {
-				tiles.put(pos, result);
+			if (CaveMapRenderer.bakeChunk(summary, layer, pos)) {
+				done.add(pos);
 			}
 		}
 	}
 
-	public @Nullable CaveTileResult get(ChunkPos pos) {
-		return tiles.get(pos);
+	public boolean isLoading(CaveLayer layer) {
+		CaveWorkQueue<ChunkPos> queue = queues.get(layer.id());
+		return queue != null && queue.isLoading();
 	}
 
-	public boolean isLoading() {
-		return queue.isLoading();
+	private CaveWorkQueue<ChunkPos> queue(String layerId) {
+		return queues.computeIfAbsent(layerId, ignored -> new CaveWorkQueue<>());
 	}
 }

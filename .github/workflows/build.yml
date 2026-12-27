@@ -20,12 +20,12 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build mod jars
-        run: ./gradlew build --console=plain
+      - name: Build and test
+        run: ./gradlew test build --console=plain
 
       - name: Verify built mod jars
         run: |
-          jars=$(find versions -path '*/build/libs/*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar')
+          jars=$(find build/libs -maxdepth 1 -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar')
           if [ -z "$jars" ]; then
             echo "No built mod jars found"
             exit 1
@@ -37,7 +37,7 @@ jobs:
         with:
           name: mod-jars
           path: |
-            versions/*/*/build/libs/*.jar
-            !versions/*/*/build/libs/*-sources.jar
-            !versions/*/*/build/libs/*-dev.jar
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+            !build/libs/*-dev.jar
           if-no-files-found: error
