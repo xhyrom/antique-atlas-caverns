@@ -1,12 +1,17 @@
+import net.fabricmc.loom.task.RemapJarTask
 import org.gradle.api.tasks.compile.JavaCompile
 
 plugins {
     java
     id("fabric-loom") version "1.13.6"
+    id("me.modmuss50.mod-publish-plugin") version "1.1.0"
 }
 
+val modVersion: String = property("mod_version") as String
+val minecraftVersion = "1.21.1"
+
 group = "dev.xhyrom.caverns"
-version = "0.6.0+1.21.1"
+version = "$modVersion+$minecraftVersion"
 
 base {
     archivesName.set("antique_atlas_caverns")
@@ -61,4 +66,71 @@ java {
 
 tasks.jar {
     from("LICENSE")
+}
+
+publishMods {
+    type = STABLE
+    changelog = getLatestChangelog()
+    version = "$modVersion+$minecraftVersion"
+
+    val modrinthToken = providers.gradleProperty("modrinth.token")
+        .orElse(providers.environmentVariable("MODRINTH_TOKEN"))
+    val modrinthProjectId = providers.gradleProperty("modrinth.projectId")
+        .orElse(providers.environmentVariable("MODRINTH_PROJECT_ID"))
+    val githubToken = providers.gradleProperty("github.token")
+        .orElse(providers.environmentVariable("GITHUB_TOKEN"))
+        .orElse(providers.environmentVariable("GH_TOKEN"))
+
+    val remapJarFile = tasks.named<RemapJarTask>("remapJar").flatMap { it.archiveFile }
+
+    modrinth("modrinth") {
+        accessToken.set(modrinthToken)
+        projectId.set(modrinthProjectId)
+        file.set(remapJarFile)
+        version.set("$modVersion+$minecraftVersion")
+        displayName = "Antique Atlas: Caverns $modVersion+$minecraftVersion"
+        minecraftVersions.add(minecraftVersion)
+        modLoaders.add("fabric")
+        modLoaders.add("quilt")
+        requires("antique-atlas-4")
+        requires("surveyor")
+        requires("fabric-api")
+    }
+
+    github("github") {
+        accessToken.set(githubToken)
+        repository.set("xhyrom/antique-atlas-caverns")
+        commitish.set("develop")
+        file.set(remapJarFile)
+        version.set("$modVersion+$minecraftVersion")
+        tagName.set("v$modVersion")
+        displayName = "Antique Atlas: Caverns $modVersion for Minecraft $minecraftVersion"
+    }
+}
+
+fun getLatestChangelog(): String {
+    val lines = rootProject.rootDir.resolve("CHANGELOG.md").readLines()
+    val changelogLines = mutableListOf<String>()
+    var inSegment = false
+
+    for (line in lines) {
+        if (line.startsWith("## ")) {
+            if (inSegment) break
+            inSegment = true
+        }
+        if (inSegment) {
+            changelogLines += line
+        }
+    }
+
+    return changelogLines.joinToString("\n").trim()
+}
+
+tasks.register("viewLatestChangelog") {
+    group = "documentation"
+    description = "Print the topmost single version section from the full CHANGELOG.md file."
+
+    doLast {
+        println(getLatestChangelog())
+    }
 }

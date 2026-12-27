@@ -3,7 +3,7 @@
   "id": "antique_atlas_caverns",
   "version": "${version}",
   "name": "Antique Atlas: Caverns",
-  "description": "Cave view for Antique Atlas 4, built from existing Surveyor terrain layers.",
+  "description": "Hand-drawn cave maps for Antique Atlas 4 at your exact Y level, in the same ink-on-parchment atlas book.",
   "authors": [
     "xhyrom"
   ],
