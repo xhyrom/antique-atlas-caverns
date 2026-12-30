@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+- Moved cave region cache reads and writes to a background IO thread so the client thread never stalls on gzip disk IO
+- Scoped **Caves at Y** baking and neighbor pre-baking to the visible atlas or HUD area, and stopped background pre-baking when neither the cave atlas nor the underground HUD is active
+- Changed cave region texture uploads to upload only dirty sub-rectangles instead of full 512×512 textures
+- Reduced chunk scanning work by stopping at the surface heightmap, skipping unsupported dimensions, and waiting for async region cache loads before rescanning
+- Sped up underground HUD detection with a motion-blocking heightmap fast path and throttled rechecks, and added viewport-culled HUD cave rendering (`CavernsHud.renderInBounds`)
+- Cached block and biome identifier lookups during cave baking and lowered the default `caveChunkTickLimit` from `64` to `16` for smoother frame pacing
+
 ## 0.1.0
 
 - Added hand-drawn cave maps to Antique Atlas 4, matching the book's parchment and dark-brown ink style
