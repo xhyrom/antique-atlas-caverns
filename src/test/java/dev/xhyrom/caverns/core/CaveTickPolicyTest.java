@@ -3,6 +3,8 @@ package dev.xhyrom.caverns.core;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CaveTickPolicyTest {
 	@Test
@@ -26,5 +28,14 @@ class CaveTickPolicyTest {
 	@Test
 	void ensuredLayerOnlyTicks() {
 		assertEquals(CaveTickPolicy.Action.TICK, CaveTickPolicy.plan(true, true, true, true, true));
+	}
+
+	@Test
+	void playerYBackgroundWorkNeedsVisibleConsumerAndSupportedDimension() {
+		assertFalse(CaveTickPolicy.shouldMaintainPlayerY(false, false, true));
+		assertFalse(CaveTickPolicy.shouldMaintainPlayerY(true, false, false));
+		assertFalse(CaveTickPolicy.shouldMaintainPlayerY(false, true, false));
+		assertTrue(CaveTickPolicy.shouldMaintainPlayerY(true, false, true));
+		assertTrue(CaveTickPolicy.shouldMaintainPlayerY(false, true, true));
 	}
 }

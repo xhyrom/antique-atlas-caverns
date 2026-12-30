@@ -23,6 +23,7 @@ public final class CaveAtlasData {
 	private final Map<String, CaveWorkQueue<ChunkPos>> queues = new HashMap<>();
 	private final Map<String, Set<ChunkPos>> baked = new HashMap<>();
 	private @Nullable RegistryKey<World> dimension;
+	private int lastBiomeTileCount = -1;
 
 	public static String playerYKey(int y) {
 		return CaveLayers.PLAYER_Y.id() + ":" + y;
@@ -87,6 +88,55 @@ public final class CaveAtlasData {
 
 	public void ensurePlayerY(@Nullable WorldSummary summary, int y) {
 		ensureKey(summary, playerYKey(y));
+	}
+
+	/**
+	 * Ensures only explored, not yet baked chunks within {@code radius} chunks
+	 * of {@code center} are queued for the player-Y bucket. {@code bakeable}
+	 * lets callers skip chunks whose profile is not available yet (for example
+	 * while the region cache is still loading asynchronously).
+	 */
+	public void ensurePlayerYArea(@Nullable WorldSummary summary, int y, ChunkPos center, int radius, java.util.function.Predicate<ChunkPos> bakeable) {
+		String key = playerYKey(y);
+		if (summary != null) touchDimension(summary.dimension());
+		ensuredKeys.add(key);
+		Set<ChunkPos> done = baked.computeIfAbsent(key, ignored -> new HashSet<>());
+		CaveWorkQueue<ChunkPos> queue = queue(key);
+		for (int dx = -radius; dx <= radius; dx++) {
+			for (int dz = -radius; dz <= radius; dz++) {
+				ChunkPos pos = new ChunkPos(center.x + dx, center.z + dz);
+				if (!explored.contains(pos) || done.contains(pos)) continue;
+				if (!bakeable.test(pos)) continue;
+				queue.offer(pos);
+			}
+		}
+	}
+
+	public void markPlayerYBaked(int y, ChunkPos pos) {
+		baked.computeIfAbsent(playerYKey(y), ignored -> new HashSet<>()).add(pos);
+	}
+
+	void drainPlayerY(int y) {
+		CaveWorkQueue<ChunkPos> queue = queues.get(playerYKey(y));
+		if (queue == null) return;
+		while (queue.poll() != null) {
+		}
+	}
+
+	int pendingPlayerY(int y) {
+		CaveWorkQueue<ChunkPos> queue = queues.get(playerYKey(y));
+		return queue == null ? 0 : queue.size();
+	}
+
+	boolean pendingContainsPlayerY(int y, ChunkPos pos) {
+		CaveWorkQueue<ChunkPos> queue = queues.get(playerYKey(y));
+		return queue != null && queue.isQueued(pos);
+	}
+
+	public boolean noteBiomeTileCount(int size) {
+		if (size == lastBiomeTileCount) return false;
+		lastBiomeTileCount = size;
+		return true;
 	}
 
 	private void ensureKey(@Nullable WorldSummary summary, String key) {

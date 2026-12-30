@@ -9,6 +9,7 @@ import folk.sisby.antique_atlas.AntiqueAtlas;
 import folk.sisby.antique_atlas.AntiqueAtlasConfig;
 import folk.sisby.antique_atlas.TileTexture;
 import folk.sisby.antique_atlas.WorldAtlasData;
+import folk.sisby.antique_atlas.gui.AtlasRenderer;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
 import folk.sisby.antique_atlas.reloader.TileTextures;
 import folk.sisby.surveyor.WorldSummary;
@@ -35,7 +36,10 @@ public final class CavernsAtlas {
 	private static final int BACKGROUND_NEIGHBOR_LIMIT = 4;
 	private static final int MAX_READY_SNAPSHOTS = 5;
 	private static final int MAX_PLAYER_Y_TEXTURES = 24;
-	private static final int[] NEIGHBOR_OFFSETS = {-4, 4, -8, 8};
+	private static final int HUD_VIEW_CHUNKS = 8;
+	private static final int NEIGHBOR_VIEW_CHUNKS = 4;
+	private static final int MAX_BOOK_VIEW_CHUNKS = 48;
+	private static final int[] NEIGHBOR_OFFSETS = {-4, 4};
 	private static final long TRANSITION_NANOS = 350_000_000L;
 
 	private static final Map<WorldAtlasData, CaveAtlasData> DATA = new IdentityHashMap<>();
@@ -108,7 +112,7 @@ public final class CavernsAtlas {
 	private static void seedFromWorld(WorldAtlasData atlasData, CaveAtlasData data) {
 		if (atlasData instanceof WorldAtlasDataAccess access) {
 			Map<ChunkPos, TileTexture> tiles = access.caverns$getBiomeTiles();
-			if (!tiles.isEmpty()) {
+			if (data.noteBiomeTileCount(tiles.size()) && !tiles.isEmpty()) {
 				data.addExplored(tiles.keySet());
 			}
 		}
@@ -169,12 +173,18 @@ public final class CavernsAtlas {
 		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
 		if (layer.selector() instanceof CaveLayer.PlayerY) {
 			MinecraftClient client = MinecraftClient.getInstance();
-			if (client.world != null && client.player != null) {
-				if (dimension.equals(client.world.getRegistryKey())) {
-					CaveProfileScanner.queuePlayerArea(client.world, client.player.getChunkPos(), 2, true);
+			if (client.player != null) {
+				if (client.world != null && dimension.equals(client.world.getRegistryKey())) {
+					CaveProfileScanner.queuePlayerArea(client.world, client.player.getChunkPos(), 2, false);
+				}
+				ChunkPos center = client.player.getChunkPos();
+				int radius = HUD_VIEW_CHUNKS;
+				if (client.currentScreen instanceof AtlasScreen atlasScreen) {
+					center = screenCenterChunk(atlasScreen);
+					radius = bookViewChunkRadius(atlasScreen);
 				}
 				// Works for any configured dimension, even when viewing a different dimension than the player stands in.
-				tickPlayerYForDimension(client, dimension, client.player.getBlockY(), true, chunkLimit(), true);
+				tickPlayerYForDimension(dimension, client.player.getBlockY(), true, chunkLimit(), true, center, radius);
 			}
 		} else if (layer.selector() instanceof CaveLayer.AllDepths) {
 			data.ensureLayer(summary, layer);
@@ -235,13 +245,34 @@ public final class CavernsAtlas {
 		}
 	}
 
+	private static @Nullable ChunkPos screenCenterChunk(AtlasScreen screen) {
+		double centerScreenX = screen.getGuiX() + AtlasRenderer.MAP_BORDER_WIDTH + screen.mapWidth() / 2.0;
+		double centerScreenY = screen.getGuiY() + AtlasRenderer.MAP_BORDER_HEIGHT + screen.mapHeight() / 2.0;
+		int centerX = screen.screenXToWorldX(centerScreenX);
+		int centerZ = screen.screenYToWorldZ(centerScreenY);
+		return new ChunkPos(centerX >> 4, centerZ >> 4);
+	}
+
+	private static int bookViewChunkRadius(AtlasScreen screen) {
+		double pixelsPerBlock = Math.max(0.05, screen.getPixelsPerBlock());
+		double blocks = Math.hypot(screen.mapWidth() / 2.0, screen.mapHeight() / 2.0) / pixelsPerBlock + 32.0;
+		return Math.max(2, Math.min(MAX_BOOK_VIEW_CHUNKS, (int) Math.ceil(blocks / 16.0)));
+	}
+
+	private static boolean hasBakeableProfile(RegistryKey<World> dimension, ChunkPos pos) {
+		return CaveSliceStore.isRegionReady(dimension, pos) && CaveSliceStore.getProfile(dimension, pos) != null;
+	}
+
 	/**
-	 * Keeps one dimension's Y bucket and its neighbours pre-baked. When
+	 * Keeps one dimension's Y bucket and its neighbours pre-baked around the
+	 * viewer while something actually displays the slice. When
 	 * {@code activateDesired} is true, the desired bucket becomes the displayed
 	 * one once ready (with a crossfade from the previous displayed bucket).
 	 */
-	private static void tickPlayerYForDimension(MinecraftClient client, RegistryKey<World> dimension, int playerY,
-												boolean activateDesired, int currentBudget, boolean prefetchNeighbors) {
+	private static void tickPlayerYForDimension(RegistryKey<World> dimension, int playerY,
+												boolean activateDesired, int currentBudget, boolean prefetchNeighbors,
+												ChunkPos center, int radius) {
+		if (!isSupported(dimension)) return;
 		WorldAtlasData atlasData = WorldAtlasData.getOrCreate(dimension);
 		CaveAtlasData data = data(atlasData);
 		data.touchDimension(dimension);
@@ -258,6 +289,7 @@ public final class CavernsAtlas {
 				targetSnapshot = null;
 				activateSnapshot(data, desired);
 			}
+			data.ensurePlayerYArea(summary, desired.y(), center, radius, pos -> hasBakeableProfile(dimension, pos));
 			data.tickPlayerY(summary, desired.y(), currentBudget);
 			desiredReady = true;
 		} else {
@@ -268,9 +300,7 @@ public final class CavernsAtlas {
 				targetSnapshot = desired;
 				CaveMapRenderer.retainPlayerY(keepMap(null));
 			}
-			if (!data.isPlayerYEnsured(desired.y())) {
-				data.ensurePlayerY(summary, desired.y());
-			}
+			data.ensurePlayerYArea(summary, desired.y(), center, radius, pos -> hasBakeableProfile(dimension, pos));
 			data.tickPlayerY(summary, desired.y(), currentBudget);
 			desiredReady = !data.isLoadingPlayerY(desired.y());
 			if (desiredReady) {
@@ -293,13 +323,12 @@ public final class CavernsAtlas {
 
 		if (!prefetchNeighbors) return;
 		if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) return;
+		int neighborRadius = Math.min(radius, NEIGHBOR_VIEW_CHUNKS);
 		for (int offset : NEIGHBOR_OFFSETS) {
 			SnapshotKey neighbor = new SnapshotKey(dimension, desired.y() + offset);
 			if (READY.contains(neighbor) || neighbor.equals(activeSnapshot) || neighbor.equals(targetSnapshot)) continue;
 			if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) break;
-			if (!data.isPlayerYEnsured(neighbor.y())) {
-				data.ensurePlayerY(summary, neighbor.y());
-			}
+			data.ensurePlayerYArea(summary, neighbor.y(), center, neighborRadius, pos -> hasBakeableProfile(dimension, pos));
 			data.tickPlayerY(summary, neighbor.y(), BACKGROUND_NEIGHBOR_LIMIT);
 			if (!data.isLoadingPlayerY(neighbor.y())) {
 				READY.add(neighbor);
@@ -326,18 +355,30 @@ public final class CavernsAtlas {
 		finishTransitionIfDone(client);
 
 		AtlasScreen screen = client.currentScreen instanceof AtlasScreen atlasScreen ? atlasScreen : null;
+		if (screen != null && screen.dim() == null) {
+			CaveMapRenderer.uploadDirty();
+			return;
+		}
 		CaveLayer layer = currentLayer();
 		RegistryKey<World> playerDim = client.world.getRegistryKey();
 		int playerY = client.player.getBlockY();
-		boolean viewingPlayerYHere = screen != null && layer != null
-			&& layer.selector() instanceof CaveLayer.PlayerY
+		boolean playerYLayer = layer != null && layer.selector() instanceof CaveLayer.PlayerY;
+		boolean viewingPlayerYHere = screen != null && playerYLayer
 			&& screen.dim().equals(playerDim) && isEffective(screen.dim(), layer);
+		boolean viewingPlayerYElsewhere = screen != null && playerYLayer
+			&& !screen.dim().equals(playerDim) && isEffective(screen.dim(), layer);
+		// The HUD is hidden while any screen is open; only honor its demand during gameplay.
+		boolean hudDemand = screen == null && isSupported(playerDim) && CavernsHud.hasHudDemand(playerDim);
 
-		if (viewingPlayerYHere) {
-			tickPlayerYForDimension(client, playerDim, playerY, true, chunkLimit(), true);
-		} else {
-			// Keep the player's own dimension pre-baked in the background, even when viewing another dimension.
-			tickPlayerYForDimension(client, playerDim, playerY, screen == null, BACKGROUND_CURRENT_LIMIT, true);
+		if (CaveTickPolicy.shouldMaintainPlayerY(hudDemand, viewingPlayerYHere, isSupported(playerDim))) {
+			if (viewingPlayerYHere) {
+				tickPlayerYForDimension(playerDim, playerY, true, chunkLimit(), true,
+					screenCenterChunk(screen), bookViewChunkRadius(screen));
+			} else if (hudDemand) {
+				int radius = Math.max(1, CavernsHud.hudRadiusChunks(playerDim));
+				tickPlayerYForDimension(playerDim, playerY, true, BACKGROUND_CURRENT_LIMIT, false,
+					client.player.getChunkPos(), radius);
+			}
 		}
 
 		if (screen == null) {
@@ -347,29 +388,30 @@ public final class CavernsAtlas {
 
 		RegistryKey<World> dimension = screen.dim();
 		boolean effective = isEffective(dimension, layer);
-		boolean playerYLayer = layer != null && layer.selector() instanceof CaveLayer.PlayerY;
-		if (playerYLayer && effective) {
-			if (!dimension.equals(playerDim)) {
-				tickPlayerYForDimension(client, dimension, playerY, true, chunkLimit(), true);
+		if (viewingPlayerYHere || viewingPlayerYElsewhere) {
+			if (viewingPlayerYElsewhere) {
+				tickPlayerYForDimension(dimension, playerY, true, chunkLimit(), true,
+					screenCenterChunk(screen), bookViewChunkRadius(screen));
 			}
 			CaveMapRenderer.uploadDirty();
 			return;
 		}
 
-		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
-		WorldAtlasData atlasData = null;
-		CaveAtlasData data = null;
-		if (layer != null) {
-			atlasData = WorldAtlasData.getOrCreate(dimension);
-			data = data(atlasData);
-			data.touchDimension(dimension);
-			seedFromWorld(atlasData, data);
+		if (!effective) {
+			CaveMapRenderer.uploadDirty();
+			return;
 		}
 
-		boolean allLayer = layer != null && layer.selector() instanceof CaveLayer.AllDepths;
+		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
+		WorldAtlasData atlasData = WorldAtlasData.getOrCreate(dimension);
+		CaveAtlasData data = data(atlasData);
+		data.touchDimension(dimension);
+		seedFromWorld(atlasData, data);
+
+		boolean allLayer = layer.selector() instanceof CaveLayer.AllDepths;
 		boolean hasTerrain = allLayer || (summary != null && summary.terrain() != null);
-		boolean ensured = layer != null && data != null && data.isLayerEnsured(layer);
-		CaveTickPolicy.Action action = CaveTickPolicy.plan(true, layer != null, effective, hasTerrain, ensured);
+		boolean ensured = data.isLayerEnsured(layer);
+		CaveTickPolicy.Action action = CaveTickPolicy.plan(true, true, true, hasTerrain, ensured);
 		if (action == CaveTickPolicy.Action.SKIP) {
 			CaveMapRenderer.uploadDirty();
 			return;

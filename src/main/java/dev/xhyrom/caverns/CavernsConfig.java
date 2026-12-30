@@ -24,7 +24,7 @@ public class CavernsConfig extends WrappedConfig {
 
 	@Comment("Maximum number of cave chunks baked per client tick.")
 	@IntegerRange(min = 1, max = 1000)
-	public int caveChunkTickLimit = 64;
+	public int caveChunkTickLimit = 16;
 
 	@Comment("How many blocks above and below the player's feet Y are included in the Caves at Y view.")
 	@Comment("0 shows only the exact slice. Levels farther from the player are drawn in lighter ink.")

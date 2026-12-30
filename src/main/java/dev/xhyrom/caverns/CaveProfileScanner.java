@@ -1,5 +1,6 @@
 package dev.xhyrom.caverns;
 
+import dev.xhyrom.caverns.core.CaveScanPolicy;
 import dev.xhyrom.caverns.core.ChunkSliceProfile;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
@@ -48,7 +49,11 @@ public final class CaveProfileScanner {
 	}
 
 	public static void init() {
-		ClientChunkEvents.CHUNK_LOAD.register((world, chunk) -> enqueue(world.getRegistryKey(), chunk.getPos(), false));
+		ClientChunkEvents.CHUNK_LOAD.register((world, chunk) -> {
+			if (CaveScanPolicy.shouldScan(CavernsConfig.INSTANCE.isSupported(world.getRegistryKey()))) {
+				enqueue(world.getRegistryKey(), chunk.getPos(), false);
+			}
+		});
 	}
 
 	public static void reset() {
@@ -100,6 +105,7 @@ public final class CaveProfileScanner {
 		if (world == null || client.player == null) return;
 
 		RegistryKey<World> dimension = world.getRegistryKey();
+		boolean supported = CaveScanPolicy.shouldScan(CavernsConfig.INSTANCE.isSupported(dimension));
 		if (!dimension.equals(lastDimension)) {
 			// Keep already-queued CHUNK_LOAD work on first world join; only clear
 			// stale entries when actually changing dimension.
@@ -110,12 +116,18 @@ public final class CaveProfileScanner {
 			}
 			lastDimension = dimension;
 			lastAtlasOpen = false;
-			queuePlayerArea(world, client.player.getChunkPos(), 2, true);
+			if (supported) {
+				queuePlayerArea(world, client.player.getChunkPos(), 2, false);
+			}
+		}
+		if (!supported) {
+			CaveSliceStore.tickFlush();
+			return;
 		}
 
 		boolean atlasOpen = client.currentScreen instanceof AtlasScreen;
 		if (atlasOpen && !lastAtlasOpen) {
-			queuePlayerArea(world, client.player.getChunkPos(), 2, true);
+			queuePlayerArea(world, client.player.getChunkPos(), 2, false);
 		}
 		lastAtlasOpen = atlasOpen;
 
@@ -124,7 +136,14 @@ public final class CaveProfileScanner {
 			Polled polled = poll(dimension);
 			if (polled == null) break;
 			ChunkPos pos = polled.key().pos();
-			if (!polled.force() && CaveSliceStore.getProfile(dimension, pos) != null) continue;
+			boolean regionReady = CaveSliceStore.isRegionReady(dimension, pos);
+			boolean profilePresent = regionReady && CaveSliceStore.getProfile(dimension, pos) != null;
+			CaveScanPolicy.ScanDecision decision = CaveScanPolicy.decide(polled.force(), regionReady, profilePresent);
+			if (decision == CaveScanPolicy.ScanDecision.RETRY_LATER) {
+				requeue(polled.key(), polled.force());
+				continue;
+			}
+			if (decision == CaveScanPolicy.ScanDecision.SKIP_CACHED) continue;
 			WorldChunk chunk = world.getChunkManager().getChunk(pos.x, pos.z, ChunkStatus.FULL, false);
 			if (chunk == null) continue;
 			ChunkSliceProfile profile = scanChunk(world, chunk);
@@ -133,6 +152,12 @@ public final class CaveProfileScanner {
 		}
 
 		CaveSliceStore.tickFlush();
+	}
+
+	private static void requeue(ScanKey key, boolean force) {
+		if (PENDING.putIfAbsent(key, force) == null) {
+			(force ? HIGH : NORMAL).add(key);
+		}
 	}
 
 	private static ChunkSliceProfile scanChunk(ClientWorld world, WorldChunk chunk) {
@@ -153,16 +178,17 @@ public final class CaveProfileScanner {
 		for (int x = 0; x < 16; x++) {
 			for (int z = 0; z < 16; z++) {
 				int surface = hasSurfaceHeightmap ? chunk.sampleHeightmap(Heightmap.Type.WORLD_SURFACE, x, z) : topY;
+				int limitY = CaveScanPolicy.columnLimitY(hasSurfaceHeightmap, surface, topY);
 				List<ChunkSliceProfile.Span> spans = new ArrayList<>();
 				int y = bottomY;
-				while (y < topY) {
-					while (y < topY && stateAt(sections, bottomY, x, y, z).blocksMovement()) {
+				while (y < limitY) {
+					while (y < limitY && stateAt(sections, bottomY, x, y, z).blocksMovement()) {
 						y++;
 					}
-					if (y >= topY) break;
+					if (y >= limitY) break;
 					int openBottom = y;
 					byte fluid = ChunkSliceProfile.FLUID_NONE;
-					while (y < topY) {
+					while (y < limitY) {
 						BlockState state = stateAt(sections, bottomY, x, y, z);
 						if (state.blocksMovement()) break;
 						FluidState fluidState = state.getFluidState();
@@ -175,13 +201,13 @@ public final class CaveProfileScanner {
 						}
 						y++;
 					}
-					if (y >= topY) break;
+					if (y >= limitY) break;
 					int ceilingY = y;
 					int floorY = openBottom - 1;
 					if (floorY >= bottomY) {
 						BlockState floorState = stateAt(sections, bottomY, x, floorY, z);
 						int openHeight = ceilingY - floorY - 1;
-						if (floorState.blocksMovement() && openHeight >= 2 && ceilingY < surface - 2) {
+						if (floorState.blocksMovement() && openHeight >= 2 && CaveScanPolicy.qualifiesCeiling(hasSurfaceHeightmap, ceilingY, surface)) {
 							RegistryEntry<Biome> biome = world.getBiome(new BlockPos(startX + x, floorY + 1, startZ + z));
 							String biomeId = biome.getKey().map(key -> key.getValue().toString()).orElse("minecraft:plains");
 							String blockId = Registries.BLOCK.getId(floorState.getBlock()).toString();

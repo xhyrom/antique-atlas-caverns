@@ -4,6 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import dev.xhyrom.caverns.core.CaveLayer;
 import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.ChunkSliceProfile;
+import dev.xhyrom.caverns.core.DirtyRect;
 import folk.sisby.antique_atlas.gui.AtlasRenderer;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
 import folk.sisby.antique_atlas.util.DrawBatcher;
@@ -16,6 +17,7 @@ import folk.sisby.surveyor.util.RegistryPalette;
 import net.minecraft.block.Block;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.texture.NativeImageBackedTexture;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.registry.Registries;
@@ -30,7 +32,8 @@ import org.jetbrains.annotations.Nullable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -48,7 +51,7 @@ public final class CaveMapRenderer {
 	private static final int INK_ALPHA = 0xFF000000;
 
 	private static final Map<TextureKey, RegionTexture> TEXTURES = new HashMap<>();
-	private static final Set<TextureKey> DIRTY = new LinkedHashSet<>();
+	private static final Map<TextureKey, DirtyRect> DIRTY = new LinkedHashMap<>();
 
 	private CaveMapRenderer() {
 	}
@@ -104,7 +107,7 @@ public final class CaveMapRenderer {
 			}
 		}
 
-		DIRTY.add(key);
+		DIRTY.computeIfAbsent(key, ignored -> new DirtyRect()).mark(baseX, baseZ, 16, 16);
 		return true;
 	}
 
@@ -210,6 +213,8 @@ public final class CaveMapRenderer {
 		private final Set<Long> missingProfiles = new HashSet<>();
 		private final Map<Long, BandChunkData> bandChunks = new HashMap<>();
 		private final Set<Long> missingBandChunks = new HashSet<>();
+		private final Map<Block, String> blockNames = new IdentityHashMap<>();
+		private final Map<Biome, Identifier> biomeNames = new IdentityHashMap<>();
 
 		private SliceView(RegistryKey<World> dimension, @Nullable WorldSummary summary, CaveLayer layer, int playerY) {
 			this.dimension = dimension;
@@ -299,8 +304,9 @@ public final class CaveMapRenderer {
 			int floorY = TOP_Y - data.raw.depths()[i];
 			Block block = data.blockPalette.get(data.raw.blocks()[i]);
 			Biome biome = data.biomePalette.get(data.raw.biomes()[i]);
-			String blockId = block == null ? "minecraft:stone" : Registries.BLOCK.getId(block).toString();
-			Identifier biomeId = biome == null ? null : data.biomeRegistry.getId(biome);
+			String blockId = block == null ? "minecraft:stone" : blockNames.computeIfAbsent(block, b -> Registries.BLOCK.getId(b).toString());
+			Registry<Biome> biomeRegistry = data.biomeRegistry;
+			Identifier biomeId = biome == null ? null : biomeNames.computeIfAbsent(biome, b -> biomeRegistry.getId(b));
 			return new Cell(
 				false,
 				true,
@@ -333,11 +339,15 @@ public final class CaveMapRenderer {
 
 	public static void uploadDirty() {
 		if (DIRTY.isEmpty()) return;
-		for (TextureKey key : DIRTY) {
-			RegionTexture region = TEXTURES.get(key);
-			if (region != null) {
-				region.texture().upload();
-			}
+		for (Map.Entry<TextureKey, DirtyRect> entry : DIRTY.entrySet()) {
+			RegionTexture region = TEXTURES.get(entry.getKey());
+			DirtyRect rect = entry.getValue();
+			if (region == null || rect.isEmpty()) continue;
+			NativeImage image = region.texture().getImage();
+			if (image == null) continue;
+			region.texture().bindTexture();
+			// Upload only the changed sub-rectangle: (level, offsetX, offsetY, sourceSkipX, sourceSkipY, width, height, blur, clamp, mipmap, close)
+			image.upload(0, rect.minX(), rect.minY(), rect.minX(), rect.minY(), rect.width(), rect.height(), false, false, false, false);
 		}
 		DIRTY.clear();
 	}
@@ -436,6 +446,11 @@ public final class CaveMapRenderer {
 	 * responsible for blending state and clipping.
 	 */
 	public static void drawPlayerYWorld(DrawContext context, RegistryKey<World> dimension) {
+		drawPlayerYWorld(context, dimension, Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY);
+	}
+
+	public static void drawPlayerYWorld(DrawContext context, RegistryKey<World> dimension,
+										double minX, double minZ, double maxX, double maxZ) {
 		int shownY = CavernsAtlas.displayedPlayerY(dimension);
 		if (shownY == Integer.MIN_VALUE) return;
 
@@ -446,17 +461,18 @@ public final class CaveMapRenderer {
 		RenderSystem.defaultBlendFunc();
 		try {
 			if (previousY != Integer.MIN_VALUE && progress < 1.0F) {
-				drawPlayerYSnapshotWorld(context, dimension, layerId, previousY, 1.0F - progress);
-				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, progress);
+				drawPlayerYSnapshotWorld(context, dimension, layerId, previousY, 1.0F - progress, minX, minZ, maxX, maxZ);
+				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, progress, minX, minZ, maxX, maxZ);
 			} else {
-				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, 1.0F);
+				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, 1.0F, minX, minZ, maxX, maxZ);
 			}
 		} finally {
 			RenderSystem.disableBlend();
 		}
 	}
 
-	private static void drawPlayerYSnapshotWorld(DrawContext context, RegistryKey<World> dimension, String layerId, int y, float alpha) {
+	private static void drawPlayerYSnapshotWorld(DrawContext context, RegistryKey<World> dimension, String layerId, int y, float alpha,
+												 double minX, double minZ, double maxX, double maxZ) {
 		if (alpha <= 0.001F) return;
 		int alphaInt = Math.max(0, Math.min(255, Math.round(alpha * 255.0F)));
 		int argb = (alphaInt << 24) | 0x00FFFFFF;
@@ -466,6 +482,12 @@ public final class CaveMapRenderer {
 			if (!key.dimension().equals(dimension) || !key.layerId().equals(layerId) || key.playerY() != y) continue;
 
 			RegionPos region = key.region();
+			double regionMinX = region.blockX();
+			double regionMinZ = region.blockZ();
+			if (regionMinX + REGION_PIXELS < minX || regionMinX > maxX
+				|| regionMinZ + REGION_PIXELS < minZ || regionMinZ > maxZ) {
+				continue;
+			}
 			matrices.push();
 			matrices.translate(region.blockX(), region.blockZ(), 0.0);
 			DrawBatcher.drawSingle(matrices, null, entry.getValue().id(), REGION_PIXELS, REGION_PIXELS, AtlasRenderer.MAX_LIGHT,
@@ -481,7 +503,7 @@ public final class CaveMapRenderer {
 			MinecraftClient.getInstance().getTextureManager().destroyTexture(entry.getValue().id());
 			TEXTURES.remove(entry.getKey());
 		}
-		DIRTY.removeIf(key -> key.layerId().equals(layerId));
+		DIRTY.keySet().removeIf(key -> key.layerId().equals(layerId));
 	}
 
 	public static int playerYTextureCount() {
@@ -502,7 +524,7 @@ public final class CaveMapRenderer {
 			MinecraftClient.getInstance().getTextureManager().destroyTexture(entry.getValue().id());
 			TEXTURES.remove(key);
 		}
-		DIRTY.removeIf(key -> {
+		DIRTY.keySet().removeIf(key -> {
 			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id())) return false;
 			Set<Integer> keep = keepByDimension.get(key.dimension());
 			return keep == null || !keep.contains(key.playerY());
