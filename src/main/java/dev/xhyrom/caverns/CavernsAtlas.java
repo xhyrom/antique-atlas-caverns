@@ -2,8 +2,10 @@ package dev.xhyrom.caverns;
 
 import dev.xhyrom.caverns.core.AtlasMode;
 import dev.xhyrom.caverns.core.AtlasModeCycle;
+import dev.xhyrom.caverns.core.CaveBadgeLabel;
 import dev.xhyrom.caverns.core.CaveLayer;
 import dev.xhyrom.caverns.core.CaveLayers;
+import dev.xhyrom.caverns.core.CaveSnapshotPolicy;
 import dev.xhyrom.caverns.core.CaveTickPolicy;
 import folk.sisby.antique_atlas.AntiqueAtlas;
 import folk.sisby.antique_atlas.AntiqueAtlasConfig;
@@ -29,9 +31,9 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 public final class CavernsAtlas {
-	private static final int BUCKET_SIZE = 4;
 	private static final int BACKGROUND_CURRENT_LIMIT = 16;
 	private static final int BACKGROUND_NEIGHBOR_LIMIT = 4;
 	private static final int MAX_READY_SNAPSHOTS = 5;
@@ -39,6 +41,9 @@ public final class CavernsAtlas {
 	private static final int HUD_VIEW_CHUNKS = 8;
 	private static final int NEIGHBOR_VIEW_CHUNKS = 4;
 	private static final int MAX_BOOK_VIEW_CHUNKS = 48;
+	private static final int BOOTSTRAP_RADIUS = 1;
+	private static final long ACTIVATION_GRACE_NANOS = 1_500_000_000L;
+	private static final long TARGET_SETTLE_NANOS = 150_000_000L;
 	private static final int[] NEIGHBOR_OFFSETS = {-4, 4};
 	private static final long TRANSITION_NANOS = 350_000_000L;
 
@@ -48,7 +53,11 @@ public final class CavernsAtlas {
 	private static @Nullable SnapshotKey activeSnapshot;
 	private static @Nullable SnapshotKey previousSnapshot;
 	private static @Nullable SnapshotKey targetSnapshot;
+	private static @Nullable SnapshotKey pendingTarget;
 	private static long transitionStartNanos;
+	private static long pendingTargetSinceNanos;
+	private static long targetAdoptedNanos;
+	private static @Nullable RegistryKey<World> lastPlayerDimension;
 
 	private CavernsAtlas() {
 	}
@@ -86,8 +95,12 @@ public final class CavernsAtlas {
 		return Math.max(0.0F, Math.min(1.0F, (float) elapsed / (float) TRANSITION_NANOS));
 	}
 
-	private static int bucketCenter(int playerY) {
-		return Math.floorDiv(playerY, BUCKET_SIZE) * BUCKET_SIZE + BUCKET_SIZE / 2;
+	public static int bucketCenter(int playerY) {
+		return CaveSnapshotPolicy.bucketCenter(playerY);
+	}
+
+	public static int badgeLabelY(RegistryKey<World> dimension, int playerBlockY) {
+		return CaveBadgeLabel.labelY(playerBlockY, displayedPlayerY(dimension), bucketCenter(playerBlockY));
 	}
 
 	public static boolean isSupported(@Nullable RegistryKey<World> dimension) {
@@ -96,12 +109,6 @@ public final class CavernsAtlas {
 
 	public static boolean isEffective(@Nullable RegistryKey<World> dimension, @Nullable CaveLayer layer) {
 		return layer != null && isSupported(dimension);
-	}
-
-	public static int exploredVersion(RegistryKey<World> dimension) {
-		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
-		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
-		return data == null ? 0 : data.exploredVersion();
 	}
 
 	public static boolean isExplored(RegistryKey<World> dimension, ChunkPos pos) {
@@ -113,6 +120,12 @@ public final class CavernsAtlas {
 		if (atlasData == null) return false;
 		CaveAtlasData data = DATA.get(atlasData);
 		return data != null && data.isExplored(pos);
+	}
+
+	public static int exploredVersion(RegistryKey<World> dimension) {
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		return data == null ? 0 : data.exploredVersion();
 	}
 
 	private static CaveAtlasData data(WorldAtlasData atlasData) {
@@ -171,6 +184,22 @@ public final class CavernsAtlas {
 		return data.isLoading(layer);
 	}
 
+	public static boolean isHudSnapshotUsable(RegistryKey<World> dimension, ChunkPos center, int playerBlockY) {
+		SnapshotKey active = activeSnapshot;
+		if (active == null || !active.dimension().equals(dimension)) return false;
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		if (data == null) return false;
+		if (active.y() == bucketCenter(playerBlockY)) return true;
+		return data.isPlayerYAreaBaked(active.y(), center, 0);
+	}
+
+	public static boolean isHudSnapshotUsable(RegistryKey<World> dimension, ChunkPos center) {
+		MinecraftClient client = MinecraftClient.getInstance();
+		int playerY = client.player == null ? 0 : client.player.getBlockY();
+		return isHudSnapshotUsable(dimension, center, playerY);
+	}
+
 	public static boolean toggle(@Nullable RegistryKey<World> dimension) {
 		if (!isSupported(dimension)) return false;
 		CYCLE.next();
@@ -181,27 +210,33 @@ public final class CavernsAtlas {
 		data.touchDimension(dimension);
 		seedFromWorld(atlasData, data);
 		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
+		MinecraftClient client = MinecraftClient.getInstance();
+		ChunkPos center = client.player != null ? client.player.getChunkPos() : new ChunkPos(0, 0);
+		int radius = HUD_VIEW_CHUNKS;
+		if (client.currentScreen instanceof AtlasScreen atlasScreen) {
+			center = screenCenterChunk(atlasScreen);
+			radius = bookViewChunkRadius(atlasScreen);
+		}
 		if (layer.selector() instanceof CaveLayer.PlayerY) {
-			MinecraftClient client = MinecraftClient.getInstance();
 			if (client.player != null) {
 				if (client.world != null && dimension.equals(client.world.getRegistryKey())) {
 					CaveProfileScanner.queuePlayerArea(client.world, client.player.getChunkPos(), 2, false);
+					CaveProfileScanner.requestArea(dimension, client.world, center, radius);
 				}
-				ChunkPos center = client.player.getChunkPos();
-				int radius = HUD_VIEW_CHUNKS;
-				if (client.currentScreen instanceof AtlasScreen atlasScreen) {
-					center = screenCenterChunk(atlasScreen);
-					radius = bookViewChunkRadius(atlasScreen);
-				}
-				// Works for any configured dimension, even when viewing a different dimension than the player stands in.
 				tickPlayerYForDimension(dimension, client.player.getBlockY(), true, chunkLimit(), true, center, radius);
 			}
-		} else if (layer.selector() instanceof CaveLayer.AllDepths) {
-			data.ensureLayer(summary, layer);
-		} else if (summary != null && summary.terrain() != null) {
-			data.ensureLayer(summary, layer);
+		} else {
+			Predicate<ChunkPos> bakeable = layerBakeable(dimension, summary, layer);
+			data.ensureLayerArea(summary, layer, center, radius, bakeable);
 		}
 		return true;
+	}
+
+	private static Predicate<ChunkPos> layerBakeable(RegistryKey<World> dimension, @Nullable WorldSummary summary, CaveLayer layer) {
+		if (layer.selector() instanceof CaveLayer.AllDepths) {
+			return pos -> hasBakeableProfile(dimension, pos);
+		}
+		return pos -> summary != null && summary.terrain() != null && summary.terrain().get(pos) != null;
 	}
 
 	private static void dropSnapshot(@Nullable SnapshotKey key) {
@@ -222,11 +257,36 @@ public final class CavernsAtlas {
 		trimCache(data, key);
 	}
 
+	private static void clearSnapshotState() {
+		READY.clear();
+		activeSnapshot = null;
+		previousSnapshot = null;
+		targetSnapshot = null;
+		pendingTarget = null;
+		transitionStartNanos = 0L;
+		pendingTargetSinceNanos = 0L;
+		targetAdoptedNanos = 0L;
+	}
+
+	private static void onDimensionChanged() {
+		clearSnapshotState();
+		CaveMapRenderer.retainPlayerY(Map.of());
+	}
+
+	private static void cancelUnreadyTarget() {
+		pendingTarget = null;
+		if (targetSnapshot != null && !targetSnapshot.equals(activeSnapshot) && !READY.contains(targetSnapshot)) {
+			dropSnapshot(targetSnapshot);
+			targetSnapshot = null;
+		}
+	}
+
 	private static Map<RegistryKey<World>, Set<Integer>> keepMap(@Nullable SnapshotKey protectedKey) {
 		Map<RegistryKey<World>, Set<Integer>> keep = new HashMap<>();
 		for (SnapshotKey key : READY) keep.computeIfAbsent(key.dimension(), k -> new HashSet<>()).add(key.y());
 		addKeep(keep, activeSnapshot);
 		addKeep(keep, targetSnapshot);
+		addKeep(keep, pendingTarget);
 		addKeep(keep, protectedKey);
 		if (previousSnapshot != null && transitionStartNanos > 0L) addKeep(keep, previousSnapshot);
 		return keep;
@@ -243,6 +303,7 @@ public final class CavernsAtlas {
 			SnapshotKey evict = null;
 			for (SnapshotKey candidate : READY) {
 				if (candidate.equals(activeSnapshot) || candidate.equals(targetSnapshot) || candidate.equals(protectedKey)) continue;
+				if (candidate.equals(pendingTarget)) continue;
 				if (previousSnapshot != null && transitionStartNanos > 0L && candidate.equals(previousSnapshot)) continue;
 				evict = candidate;
 				break;
@@ -275,9 +336,9 @@ public final class CavernsAtlas {
 
 	/**
 	 * Keeps one dimension's Y bucket and its neighbours pre-baked around the
-	 * viewer while something actually displays the slice. When
-	 * {@code activateDesired} is true, the desired bucket becomes the displayed
-	 * one once ready (with a crossfade from the previous displayed bucket).
+	 * viewer while something actually displays the slice. The desired bucket
+	 * only becomes the target after a short settle window while an active slice
+	 * is usable, and activates once its bootstrap ring is baked (or grace expires).
 	 */
 	private static void tickPlayerYForDimension(RegistryKey<World> dimension, int playerY,
 												boolean activateDesired, int currentBudget, boolean prefetchNeighbors,
@@ -288,43 +349,58 @@ public final class CavernsAtlas {
 		data.touchDimension(dimension);
 		seedFromWorld(atlasData, data);
 		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
-
+		long now = System.nanoTime();
 		SnapshotKey desired = new SnapshotKey(dimension, bucketCenter(playerY));
-		boolean desiredReady;
-		if (READY.contains(desired)) {
-			if (activateDesired && !desired.equals(activeSnapshot)) {
-				if (targetSnapshot != null && !targetSnapshot.equals(desired) && !targetSnapshot.equals(activeSnapshot) && !READY.contains(targetSnapshot)) {
-					dropSnapshot(targetSnapshot);
-				}
-				targetSnapshot = null;
-				activateSnapshot(data, desired);
+		boolean activeMatches = activeSnapshot != null && activeSnapshot.dimension().equals(dimension);
+		boolean activeUsable = activeMatches
+			&& (activeSnapshot.y() == desired.y() || data.isPlayerYAreaBaked(activeSnapshot.y(), center, 0));
+
+		if (desired.equals(activeSnapshot)) {
+			pendingTarget = null;
+			if (targetSnapshot != null && !targetSnapshot.equals(activeSnapshot) && !READY.contains(targetSnapshot)) {
+				dropSnapshot(targetSnapshot);
 			}
-			data.ensurePlayerYArea(summary, desired.y(), center, radius, pos -> hasBakeableProfile(dimension, pos));
-			data.tickPlayerY(summary, desired.y(), currentBudget);
-			desiredReady = true;
-		} else {
-			if (activateDesired && !desired.equals(targetSnapshot)) {
-				if (targetSnapshot != null && !targetSnapshot.equals(activeSnapshot) && !READY.contains(targetSnapshot)) {
-					dropSnapshot(targetSnapshot);
-				}
-				targetSnapshot = desired;
-				CaveMapRenderer.retainPlayerY(keepMap(null));
+			targetSnapshot = null;
+		} else if (activateDesired) {
+			if (!desired.equals(pendingTarget)) {
+				pendingTarget = desired;
+				pendingTargetSinceNanos = now;
 			}
-			data.ensurePlayerYArea(summary, desired.y(), center, radius, pos -> hasBakeableProfile(dimension, pos));
-			data.tickPlayerY(summary, desired.y(), currentBudget);
-			desiredReady = !data.isLoadingPlayerY(desired.y());
-			if (desiredReady) {
-				READY.add(desired);
-				if (activateDesired) {
-					targetSnapshot = null;
-					activateSnapshot(data, desired);
-				} else if (!desired.equals(activeSnapshot)) {
-					trimCache(data, desired);
+			int activeY = activeMatches ? activeSnapshot.y() : Integer.MIN_VALUE;
+			if (CaveSnapshotPolicy.shouldRetarget(now, pendingTargetSinceNanos, TARGET_SETTLE_NANOS, activeUsable, activeY, desired.y())) {
+				pendingTarget = null;
+				if (!desired.equals(targetSnapshot)) {
+					if (targetSnapshot != null && !targetSnapshot.equals(activeSnapshot) && !READY.contains(targetSnapshot)) {
+						dropSnapshot(targetSnapshot);
+					}
+					targetSnapshot = desired;
+					targetAdoptedNanos = now;
+					CaveMapRenderer.retainPlayerY(keepMap(null));
 				}
 			}
 		}
 
-		if (!desiredReady) {
+		boolean workingDesired = desired.equals(activeSnapshot) || desired.equals(targetSnapshot);
+		if (workingDesired) {
+			data.setPlayerYViewport(desired.y(), center, radius);
+			data.ensurePlayerYArea(summary, desired.y(), center, radius, pos -> hasBakeableProfile(dimension, pos));
+			data.tickPlayerY(summary, desired.y(), currentBudget);
+		}
+
+		boolean desiredActive = desired.equals(activeSnapshot);
+		if (!desiredActive && desired.equals(targetSnapshot) && activateDesired) {
+			boolean usable = data.isPlayerYAreaBaked(desired.y(), center, BOOTSTRAP_RADIUS)
+				|| now - targetAdoptedNanos >= ACTIVATION_GRACE_NANOS;
+			if (usable) {
+				READY.add(desired);
+				targetSnapshot = null;
+				pendingTarget = null;
+				activateSnapshot(data, desired);
+				desiredActive = true;
+			}
+		}
+
+		if (!desiredActive) {
 			if (activeSnapshot != null && activeSnapshot.dimension().equals(dimension) && !activeSnapshot.equals(desired)) {
 				data.tickPlayerY(summary, activeSnapshot.y(), BACKGROUND_NEIGHBOR_LIMIT);
 			}
@@ -336,7 +412,7 @@ public final class CavernsAtlas {
 		int neighborRadius = Math.min(radius, NEIGHBOR_VIEW_CHUNKS);
 		for (int offset : NEIGHBOR_OFFSETS) {
 			SnapshotKey neighbor = new SnapshotKey(dimension, desired.y() + offset);
-			if (READY.contains(neighbor) || neighbor.equals(activeSnapshot) || neighbor.equals(targetSnapshot)) continue;
+			if (READY.contains(neighbor) || neighbor.equals(activeSnapshot) || neighbor.equals(targetSnapshot) || neighbor.equals(pendingTarget)) continue;
 			if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) break;
 			data.ensurePlayerYArea(summary, neighbor.y(), center, neighborRadius, pos -> hasBakeableProfile(dimension, pos));
 			data.tickPlayerY(summary, neighbor.y(), BACKGROUND_NEIGHBOR_LIMIT);
@@ -345,6 +421,9 @@ public final class CavernsAtlas {
 				trimCache(data, neighbor);
 				if (!READY.contains(neighbor)) break;
 			}
+		}
+		if (READY.size() > MAX_READY_SNAPSHOTS || CaveMapRenderer.playerYTextureCount() > MAX_PLAYER_Y_TEXTURES) {
+			trimCache(data, targetSnapshot != null ? targetSnapshot : activeSnapshot);
 		}
 	}
 
@@ -364,34 +443,42 @@ public final class CavernsAtlas {
 		if (handler == null) return;
 		finishTransitionIfDone(client);
 
+		RegistryKey<World> playerDim = client.world.getRegistryKey();
+		if (lastPlayerDimension != null && !lastPlayerDimension.equals(playerDim)) {
+			onDimensionChanged();
+		}
+		lastPlayerDimension = playerDim;
+
 		AtlasScreen screen = client.currentScreen instanceof AtlasScreen atlasScreen ? atlasScreen : null;
 		if (screen != null && screen.dim() == null) {
 			CaveMapRenderer.uploadDirty();
 			return;
 		}
 		CaveLayer layer = currentLayer();
-		RegistryKey<World> playerDim = client.world.getRegistryKey();
 		int playerY = client.player.getBlockY();
 		boolean playerYLayer = layer != null && layer.selector() instanceof CaveLayer.PlayerY;
 		boolean viewingPlayerYHere = screen != null && playerYLayer
 			&& screen.dim().equals(playerDim) && isEffective(screen.dim(), layer);
 		boolean viewingPlayerYElsewhere = screen != null && playerYLayer
 			&& !screen.dim().equals(playerDim) && isEffective(screen.dim(), layer);
-		// The HUD is hidden while any screen is open; only honor its demand during gameplay.
 		boolean hudDemand = screen == null && isSupported(playerDim) && CavernsHud.hasHudDemand(playerDim);
 
 		if (CaveTickPolicy.shouldMaintainPlayerY(hudDemand, viewingPlayerYHere, isSupported(playerDim))) {
 			if (viewingPlayerYHere) {
-				tickPlayerYForDimension(playerDim, playerY, true, chunkLimit(), true,
-					screenCenterChunk(screen), bookViewChunkRadius(screen));
+				ChunkPos center = screenCenterChunk(screen);
+				int radius = bookViewChunkRadius(screen);
+				CaveProfileScanner.requestArea(playerDim, client.world, center, radius);
+				tickPlayerYForDimension(playerDim, playerY, true, chunkLimit(), true, center, radius);
 			} else if (hudDemand) {
+				ChunkPos center = client.player.getChunkPos();
 				int radius = Math.max(1, CavernsHud.hudRadiusChunks(playerDim));
-				tickPlayerYForDimension(playerDim, playerY, true, BACKGROUND_CURRENT_LIMIT, false,
-					client.player.getChunkPos(), radius);
+				CaveProfileScanner.requestArea(playerDim, client.world, center, radius);
+				tickPlayerYForDimension(playerDim, playerY, true, chunkLimit(), true, center, radius);
 			}
 		}
 
 		if (screen == null) {
+			if (!hudDemand) cancelUnreadyTarget();
 			CaveMapRenderer.uploadDirty();
 			return;
 		}
@@ -400,14 +487,16 @@ public final class CavernsAtlas {
 		boolean effective = isEffective(dimension, layer);
 		if (viewingPlayerYHere || viewingPlayerYElsewhere) {
 			if (viewingPlayerYElsewhere) {
-				tickPlayerYForDimension(dimension, playerY, true, chunkLimit(), true,
-					screenCenterChunk(screen), bookViewChunkRadius(screen));
+				ChunkPos center = screenCenterChunk(screen);
+				int radius = bookViewChunkRadius(screen);
+				CaveProfileScanner.requestArea(dimension, client.world, center, radius);
+				tickPlayerYForDimension(dimension, playerY, true, chunkLimit(), true, center, radius);
 			}
 			CaveMapRenderer.uploadDirty();
 			return;
 		}
 
-		if (!effective) {
+		if (!effective || layer == null) {
 			CaveMapRenderer.uploadDirty();
 			return;
 		}
@@ -418,17 +507,10 @@ public final class CavernsAtlas {
 		data.touchDimension(dimension);
 		seedFromWorld(atlasData, data);
 
-		boolean allLayer = layer.selector() instanceof CaveLayer.AllDepths;
-		boolean hasTerrain = allLayer || (summary != null && summary.terrain() != null);
-		boolean ensured = data.isLayerEnsured(layer);
-		CaveTickPolicy.Action action = CaveTickPolicy.plan(true, true, true, hasTerrain, ensured);
-		if (action == CaveTickPolicy.Action.SKIP) {
-			CaveMapRenderer.uploadDirty();
-			return;
-		}
-		if (action == CaveTickPolicy.Action.INITIALIZE_AND_TICK) {
-			data.ensureLayer(summary, layer);
-		}
+		ChunkPos center = screenCenterChunk(screen);
+		int radius = bookViewChunkRadius(screen);
+		CaveProfileScanner.requestArea(dimension, client.world, center, radius);
+		data.ensureLayerArea(summary, layer, center, radius, layerBakeable(dimension, summary, layer));
 		data.tick(summary, layer, chunkLimit());
 		CaveMapRenderer.uploadDirty();
 	}
@@ -437,11 +519,8 @@ public final class CavernsAtlas {
 		CYCLE.reset();
 		DATA.clear();
 		CaveMapRenderer.reset();
-		READY.clear();
-		activeSnapshot = null;
-		previousSnapshot = null;
-		targetSnapshot = null;
-		transitionStartNanos = 0L;
+		clearSnapshotState();
+		lastPlayerDimension = null;
 	}
 
 	private static @Nullable TileTexture emptyTile() {

@@ -25,12 +25,14 @@ public final class CavernsClient implements ClientModInitializer {
 		ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
 			CaveSliceStore.resetForJoin(computeWorldKey(client));
 			CaveProfileScanner.reset();
+			CavernsHud.reset();
 		});
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
 			CaveSliceStore.flushAll();
 			CaveSliceStore.clear();
 			CaveProfileScanner.reset();
 			CavernsAtlas.reset();
+			CavernsHud.reset();
 		});
 		LOGGER.info("[Antique Atlas: Caverns] Initialized cave view.");
 	}

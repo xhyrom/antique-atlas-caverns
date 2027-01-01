@@ -1,7 +1,15 @@
 package dev.xhyrom.caverns;
 
-import dev.xhyrom.caverns.core.RefreshGate;
+import dev.xhyrom.caverns.core.CaveBadgeLabel;
+import dev.xhyrom.caverns.core.CaveDetectionState;
+import dev.xhyrom.caverns.core.CaveRoofRules;
+import dev.xhyrom.caverns.core.CaveSample;
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.FluidBlock;
+import net.minecraft.block.TranslucentBlock;
+import net.minecraft.block.piston.PistonBehavior;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.network.ClientPlayerEntity;
@@ -10,46 +18,92 @@ import net.minecraft.registry.RegistryKey;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.ChunkPos;
 import net.minecraft.world.Heightmap;
+import net.minecraft.world.LightType;
 import net.minecraft.world.World;
-import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.ChunkSection;
+import net.minecraft.world.chunk.ChunkStatus;
+import net.minecraft.world.chunk.WorldChunk;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Arrays;
+
 /**
- * Small public bridge for minimap HUD mods (Antique Atlas: Glimpse). The HUD
- * draws in world base pixels (1 px per block) after applying its own map
- * transform, and always shows the player-Y snapshot regardless of the book's
- * selected cave mode.
+ * Public bridge for minimap HUD mods (Antique Atlas: Glimpse). The HUD draws in
+ * world base pixels (1 px per block) after applying its own map transform, and
+ * always shows the player-Y snapshot regardless of the book's selected cave mode.
  */
 public final class CavernsHud {
-	/** The roof must sit at least this many blocks above the player's feet. */
-	private static final int MIN_ROOF_HEIGHT = 3;
-	private static final int ROOF_RADIUS = 1;
 	private static final int DEFAULT_RADIUS_CHUNKS = 8;
 	private static final long DEMAND_TTL_NANOS = 250_000_000L;
-	private static final long RECHECK_INTERVAL_NANOS = 150_000_000L;
-	private static final Heightmap.Type ROOF_HEIGHTMAP = Heightmap.Type.MOTION_BLOCKING_NO_LEAVES;
+	private static final long DEMAND_REFRESH_NANOS = 100_000_000L;
+	private static final long URGENT_SCAN_REFRESH_NANOS = 100_000_000L;
+	private static final int MAX_ROOF_RADIUS = 2;
+
+	private static final BlockPos.Mutable MUTABLE_POS = new BlockPos.Mutable();
+	private static final int[] SECTION_SCRATCH = new int[64];
+
+	private static CaveDetectionState detection = new CaveDetectionState(1_000_000_000L);
+	private static @Nullable ClientWorld cachedWorld;
+	private static @Nullable RegistryKey<World> cachedDimension;
+	private static long lastDemandRefreshNanos;
+	private static long lastUrgentScanNanos;
+
+	private static volatile @Nullable RegistryKey<World> demandDimension;
+	private static volatile long demandUntilNanos;
+	private static volatile int demandRadiusChunks = DEFAULT_RADIUS_CHUNKS;
+
+	private static int cachedBadgeY = Integer.MIN_VALUE;
+	private static @Nullable Text cachedBadge;
 
 	private CavernsHud() {
 	}
 
-	private static long lastCheckNanos;
-	private static boolean cachedUnderground;
-	private static RegistryKey<World> cachedDimension;
+	private static long toggleDelayNanos() {
+		return Math.max(0, Math.min(5000, CavernsConfig.INSTANCE.hudCaveToggleDelayMs)) * 1_000_000L;
+	}
 
-	private static volatile RegistryKey<World> demandDimension;
-	private static volatile long demandUntilNanos;
-	private static volatile int demandRadiusChunks = DEFAULT_RADIUS_CHUNKS;
+	private static int roofRadius() {
+		return Math.max(0, Math.min(MAX_ROOF_RADIUS, CavernsConfig.INSTANCE.hudRoofRadius));
+	}
+
+	public static void reset() {
+		detection = new CaveDetectionState(toggleDelayNanos());
+		cachedWorld = null;
+		cachedDimension = null;
+		lastDemandRefreshNanos = 0L;
+		lastUrgentScanNanos = 0L;
+		cachedBadgeY = Integer.MIN_VALUE;
+		cachedBadge = null;
+		demandDimension = null;
+		demandUntilNanos = 0L;
+		demandRadiusChunks = DEFAULT_RADIUS_CHUNKS;
+	}
 
 	/**
-	 * Called by the HUD bridge each frame while the cave HUD is visible. The
-	 * demand expires quickly, so closing the HUD (or the player surfacing)
-	 * stops all background baking on the next tick.
+	 * Called by the HUD bridge each frame while the cave HUD is visible. Updates
+	 * are throttled so repeated per-frame calls only write volatile state at
+	 * most every 100 ms.
 	 */
 	public static void requestHudSnapshot(RegistryKey<World> dimension, int radiusChunks) {
+		long now = System.nanoTime();
+		int radius = Math.max(1, Math.min(64, radiusChunks));
+		if (dimension.equals(demandDimension) && radius == demandRadiusChunks
+			&& now < demandUntilNanos && now - lastDemandRefreshNanos < DEMAND_REFRESH_NANOS) {
+			return;
+		}
 		demandDimension = dimension;
-		demandRadiusChunks = Math.max(1, Math.min(64, radiusChunks));
-		demandUntilNanos = System.nanoTime() + DEMAND_TTL_NANOS;
+		demandRadiusChunks = radius;
+		demandUntilNanos = now + DEMAND_TTL_NANOS;
+		lastDemandRefreshNanos = now;
+	}
+
+	private static void clearHudDemand(@Nullable RegistryKey<World> dimension) {
+		if (dimension != null && dimension.equals(demandDimension)) {
+			demandUntilNanos = 0L;
+			demandDimension = null;
+		}
 	}
 
 	public static boolean hasHudDemand(@Nullable RegistryKey<World> dimension) {
@@ -63,23 +117,49 @@ public final class CavernsHud {
 	/** True when the HUD should show the cave layer instead of the surface layer. */
 	public static boolean isActive(@Nullable MinecraftClient client) {
 		if (client == null || client.player == null || client.world == null) return false;
-		RegistryKey<World> dimension = client.world.getRegistryKey();
-		if (!CavernsAtlas.isSupported(dimension)) return false;
-		long now = System.nanoTime();
-		if (!dimension.equals(cachedDimension) || RefreshGate.shouldRecheck(now, lastCheckNanos, RECHECK_INTERVAL_NANOS)) {
-			cachedUnderground = isUnderground(client.world, client.player);
-			cachedDimension = dimension;
-			lastCheckNanos = now;
+		ClientWorld world = client.world;
+		RegistryKey<World> dimension = world.getRegistryKey();
+		if (!CavernsAtlas.isSupported(dimension)) {
+			clearHudDemand(dimension);
+			return false;
 		}
-		if (!cachedUnderground) return false;
+		if (world != cachedWorld || !dimension.equals(cachedDimension)) {
+			reset();
+			cachedWorld = world;
+			cachedDimension = dimension;
+		}
+		ClientPlayerEntity player = client.player;
+		BlockPos feet = player.getBlockPos();
+		long now = System.nanoTime();
+		if (detection.shouldSample(now, feet.getX(), feet.getY(), feet.getZ())) {
+			detection.update(now, feet.getX(), feet.getY(), feet.getZ(), sample(world, player));
+		}
+		if (!detection.wantsCave()) {
+			clearHudDemand(dimension);
+			return false;
+		}
 		requestHudSnapshot(dimension, DEFAULT_RADIUS_CHUNKS);
-		return CavernsAtlas.displayedPlayerY(dimension) != Integer.MIN_VALUE;
+		if (now - lastUrgentScanNanos >= URGENT_SCAN_REFRESH_NANOS) {
+			lastUrgentScanNanos = now;
+			CaveProfileScanner.queuePlayerArea(world, player.getChunkPos(), 1, true);
+		}
+		if (!detection.isCommittedCave()) return false;
+		return CavernsAtlas.isHudSnapshotUsable(dimension, player.getChunkPos(), player.getBlockY());
 	}
 
 	/** Short badge to show on a small HUD, e.g. {@code Caves at Y -31}. */
 	public static @Nullable Text badge(@Nullable MinecraftClient client) {
-		if (client == null || client.player == null) return null;
-		return Text.translatable("gui.antique_atlas_caverns.hud.cave_y", client.player.getBlockY());
+		if (client == null || client.player == null || client.world == null) return null;
+		RegistryKey<World> dimension = client.world.getRegistryKey();
+		int displayedY = CavernsAtlas.displayedPlayerY(dimension);
+		if (displayedY == Integer.MIN_VALUE) return null;
+		int playerY = client.player.getBlockY();
+		int labelY = CaveBadgeLabel.labelY(playerY, displayedY, CavernsAtlas.bucketCenter(playerY));
+		if (cachedBadge == null || cachedBadgeY != labelY) {
+			cachedBadgeY = labelY;
+			cachedBadge = Text.translatable("gui.antique_atlas_caverns.hud.cave_y", labelY);
+		}
+		return cachedBadge;
 	}
 
 	/** Draws the active player-Y snapshot, or the crossfade between two Y buckets. */
@@ -106,49 +186,98 @@ public final class CavernsHud {
 		CaveMapRenderer.drawPlayerYWorld(context, dimension, minX, minZ, maxX, maxZ);
 	}
 
-	/**
-	 * Solid-roof check over a 3x3 column footprint. Each column must have a
-	 * solid, non-leaf block above the player's eye and at least
-	 * {@link #MIN_ROOF_HEIGHT} blocks above their feet. Uses the column's
-	 * motion-blocking heightmap as a fast path and only falls back to a
-	 * vertical scan when the heightmap is missing or its top block is not
-	 * solid (for example an ocean surface).
-	 */
+	/** Instantaneous Xaero-style roof sample, without dwell debouncing. */
 	public static boolean isUnderground(ClientWorld world, ClientPlayerEntity player) {
-		BlockPos feet = player.getBlockPos();
-		int startY = Math.max(feet.getY() + MIN_ROOF_HEIGHT, (int) Math.ceil(player.getEyeY()));
-		int topY = world.getTopY();
-		BlockPos.Mutable pos = new BlockPos.Mutable();
-		for (int dx = -ROOF_RADIUS; dx <= ROOF_RADIUS; dx++) {
-			for (int dz = -ROOF_RADIUS; dz <= ROOF_RADIUS; dz++) {
-				int x = feet.getX() + dx;
-				int z = feet.getZ() + dz;
-				if (!columnRoofed(world, x, z, startY, topY, pos)) return false;
-			}
-		}
-		return true;
+		return sample(world, player) == CaveSample.ACTIVE;
 	}
 
-	private static boolean columnRoofed(ClientWorld world, int x, int z, int startY, int topY, BlockPos.Mutable pos) {
-		Chunk chunk = world.getChunk(x >> 4, z >> 4);
-		if (chunk.hasHeightmap(ROOF_HEIGHTMAP)) {
-			int topBlockY = chunk.getHeightmap(ROOF_HEIGHTMAP).get(x & 15, z & 15) - 1;
-			if (topBlockY < startY) return false;
-			if (topBlockY < topY) {
-				pos.set(x, topBlockY, z);
-				BlockState topState = world.getBlockState(pos);
-				if (topState.blocksMovement()) {
-					return !topState.isIn(BlockTags.LEAVES);
+	private static CaveSample sample(ClientWorld world, ClientPlayerEntity player) {
+		BlockPos feet = player.getBlockPos();
+		int startY = CaveRoofRules.scanStartY(feet.getY());
+		int radius = roofRadius();
+		int topY = world.getTopY();
+		int bottomY = world.getBottomY();
+		boolean hasSkyLight = world.getDimension().hasSkyLight() && !world.getDimension().hasCeiling();
+
+		if (hasSkyLight) {
+			for (int dx = -radius; dx <= radius; dx++) {
+				for (int dz = -radius; dz <= radius; dz++) {
+					MUTABLE_POS.set(feet.getX() + dx, startY, feet.getZ() + dz);
+					if (world.getLightLevel(LightType.SKY, MUTABLE_POS) >= 15) return CaveSample.NOT_ACTIVE;
 				}
 			}
 		}
-		for (int y = startY; y < topY; y++) {
-			pos.set(x, y, z);
-			BlockState state = world.getBlockState(pos);
-			if (state.blocksMovement() && !state.isIn(BlockTags.LEAVES)) {
-				return true;
+
+		for (int dx = -radius; dx <= radius; dx++) {
+			for (int dz = -radius; dz <= radius; dz++) {
+				int x = feet.getX() + dx;
+				int z = feet.getZ() + dz;
+				WorldChunk chunk = world.getChunkManager().getChunk(x >> 4, z >> 4, ChunkStatus.FULL, false);
+				if (chunk == null) return CaveSample.UNKNOWN;
+				int lx = x & 15;
+				int lz = z & 15;
+				if (hasSkyLight) {
+					if (!chunk.hasHeightmap(Heightmap.Type.WORLD_SURFACE)) return CaveSample.UNKNOWN;
+					int topBlockY = CaveRoofRules.heightmapTopBlock(chunk.sampleHeightmap(Heightmap.Type.WORLD_SURFACE, lx, lz));
+					if (topBlockY < startY) return CaveSample.NOT_ACTIVE;
+					int top = Math.min(topBlockY, topY - 1);
+					if (!columnRoofed(chunk, x, z, startY, top, bottomY)) return CaveSample.NOT_ACTIVE;
+				} else {
+					ChunkSection[] sections = chunk.getSectionArray();
+					int playerSection = Math.floorDiv(startY - bottomY, 16);
+					int count = 0;
+					int[] indices = SECTION_SCRATCH;
+					for (int i = Math.max(0, playerSection); i < sections.length; i++) {
+						ChunkSection section = sections[i];
+						if (section == null || section.isEmpty()) continue;
+						if (count == indices.length) indices = Arrays.copyOf(indices, indices.length * 2);
+						indices[count++] = i;
+					}
+					if (count == 0) return CaveSample.NOT_ACTIVE;
+					CaveRoofRules.Bounds bounds = CaveRoofRules.ceilingScanBounds(startY, bottomY, Arrays.copyOf(indices, count));
+					if (bounds == null) return CaveSample.NOT_ACTIVE;
+					int top = Math.min(bounds.topY(), topY - 1);
+					if (!columnRoofed(chunk, x, z, bounds.bottomY(), top, bottomY)) return CaveSample.NOT_ACTIVE;
+				}
+			}
+		}
+		return CaveSample.ACTIVE;
+	}
+
+	private static boolean columnRoofed(WorldChunk chunk, int x, int z, int startY, int topY, int bottomY) {
+		if (topY < startY) return false;
+		ChunkSection[] sections = chunk.getSectionArray();
+		int lx = x & 15;
+		int lz = z & 15;
+		int y = startY;
+		while (y <= topY) {
+			int sectionIndex = Math.floorDiv(y - bottomY, 16);
+			if (sectionIndex < 0 || sectionIndex >= sections.length) return false;
+			ChunkSection section = sections[sectionIndex];
+			int sectionTop = Math.min(topY, bottomY + ((sectionIndex + 1) << 4) - 1);
+			if (section == null || section.isEmpty()) {
+				y = sectionTop + 1;
+				continue;
+			}
+			for (; y <= sectionTop; y++) {
+				BlockState state = section.getBlockState(lx, (y - bottomY) & 15, lz);
+				if (isRoofBlock(state)) return true;
 			}
 		}
 		return false;
+	}
+
+	static boolean isRoofBlock(BlockState state) {
+		if (state.isAir()) return false;
+		Block block = state.getBlock();
+		return CaveRoofRules.isRoof(
+			false,
+			state.isIn(BlockTags.LEAVES),
+			block instanceof FluidBlock || state.isLiquid(),
+			state.isReplaceable(),
+			state.getPistonBehavior() == PistonBehavior.DESTROY,
+			block instanceof TranslucentBlock,
+			block == Blocks.BARRIER || block == Blocks.LIGHT || block == Blocks.STRUCTURE_VOID
+		);
 	}
 }
