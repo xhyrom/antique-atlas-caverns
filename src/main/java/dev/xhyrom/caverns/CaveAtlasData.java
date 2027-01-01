@@ -103,6 +103,16 @@ public final class CaveAtlasData {
 		}
 	}
 
+	public void onTerrainChunkUpdated(ChunkPos pos) {
+		if (!explored.contains(pos.toLong())) return;
+		Key[] keys = ensuredKeys.isEmpty() ? null : ensuredKeys.toArray(Key[]::new);
+		if (keys == null) return;
+		for (Key key : keys) {
+			if (isProfileKey(key)) continue;
+			requeueAround(key, pos, true);
+		}
+	}
+
 	public void onProfileChanged(ChunkPos pos) {
 		Key[] keys = ensuredKeys.isEmpty() ? null : ensuredKeys.toArray(Key[]::new);
 		if (keys == null) return;

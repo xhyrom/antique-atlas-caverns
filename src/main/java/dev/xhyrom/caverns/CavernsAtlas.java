@@ -24,6 +24,7 @@ import net.minecraft.util.math.ChunkPos;
 import net.minecraft.world.World;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -31,6 +32,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Predicate;
 
 public final class CavernsAtlas {
@@ -58,6 +60,12 @@ public final class CavernsAtlas {
 	private static long pendingTargetSinceNanos;
 	private static long targetAdoptedNanos;
 	private static @Nullable RegistryKey<World> lastPlayerDimension;
+	private static final ConcurrentLinkedQueue<TerrainUpdate> PENDING_TERRAIN_UPDATES = new ConcurrentLinkedQueue<>();
+	private static @Nullable TileTexture cachedEmptyTile;
+	private static boolean emptyTileReady;
+
+	private record TerrainUpdate(WorldAtlasData atlasData, WorldSummary summary, long[] chunkPositions) {
+	}
 
 	private CavernsAtlas() {
 	}
@@ -129,7 +137,16 @@ public final class CavernsAtlas {
 	}
 
 	private static CaveAtlasData data(WorldAtlasData atlasData) {
-		return DATA.computeIfAbsent(atlasData, ignored -> new CaveAtlasData());
+		CaveAtlasData existing = DATA.get(atlasData);
+		if (existing != null) return existing;
+		CaveAtlasData created = new CaveAtlasData();
+		seedFromWorld(atlasData, created);
+		DATA.put(atlasData, created);
+		return created;
+	}
+
+	public static boolean hasData(WorldAtlasData atlasData) {
+		return DATA.containsKey(atlasData);
 	}
 
 	private static void seedFromWorld(WorldAtlasData atlasData, CaveAtlasData data) {
@@ -147,9 +164,25 @@ public final class CavernsAtlas {
 
 	public static void onTerrainUpdated(WorldAtlasData atlasData, WorldSummary summary, Map<RegionPos, BitSet> chunks) {
 		CaveAtlasData data = data(atlasData);
-		seedFromWorld(atlasData, data);
 		data.onTerrainUpdated(summary, chunks);
 		CaveMapRenderer.invalidateBandCache();
+	}
+
+	public static void queueTerrainUpdate(WorldAtlasData atlasData, WorldSummary summary, Map<RegionPos, BitSet> chunks) {
+		if (!hasData(atlasData) || !isSupported(summary.dimension())) return;
+		ArrayList<Long> positions = new ArrayList<>();
+		for (Map.Entry<RegionPos, BitSet> entry : chunks.entrySet()) {
+			RegionPos region = entry.getKey();
+			BitSet bits = entry.getValue();
+			for (int i = bits.nextSetBit(0); i >= 0; i = bits.nextSetBit(i + 1)) {
+				ChunkPos pos = region.toChunk(i);
+				positions.add(pos.toLong());
+			}
+		}
+		if (positions.isEmpty()) return;
+		long[] packed = new long[positions.size()];
+		for (int i = 0; i < packed.length; i++) packed[i] = positions.get(i);
+		PENDING_TERRAIN_UPDATES.add(new TerrainUpdate(atlasData, summary, packed));
 	}
 
 	public static void onProfileScanned(RegistryKey<World> dimension, ChunkPos pos) {
@@ -167,7 +200,7 @@ public final class CavernsAtlas {
 	}
 
 	public static @Nullable TileTexture visibleTile(WorldAtlasData atlasData, ChunkPos pos) {
-		return emptyTile();
+		return emptyTileReady ? cachedEmptyTile : emptyTile();
 	}
 
 	public static boolean isCaveLoading(WorldAtlasData atlasData) {
@@ -209,7 +242,6 @@ public final class CavernsAtlas {
 		WorldAtlasData atlasData = WorldAtlasData.getOrCreate(dimension);
 		CaveAtlasData data = data(atlasData);
 		data.touchDimension(dimension);
-		seedFromWorld(atlasData, data);
 		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
 		MinecraftClient client = MinecraftClient.getInstance();
 		ChunkPos center = client.player != null ? client.player.getChunkPos() : new ChunkPos(0, 0);
@@ -348,7 +380,6 @@ public final class CavernsAtlas {
 		WorldAtlasData atlasData = WorldAtlasData.getOrCreate(dimension);
 		CaveAtlasData data = data(atlasData);
 		data.touchDimension(dimension);
-		seedFromWorld(atlasData, data);
 		WorldSummary summary = SurveyorClient.tryGetSummary(dimension);
 		long now = System.nanoTime();
 		SnapshotKey desired = new SnapshotKey(dimension, bucketCenter(playerY));
@@ -428,6 +459,47 @@ public final class CavernsAtlas {
 		}
 	}
 
+	private static void refreshEmptyTile() {
+		if (AntiqueAtlas.CONFIG.emptyHandling == AntiqueAtlasConfig.EmptyHandling.CLOUDS) {
+			cachedEmptyTile = TileTextures.getInstance().getTextures().get(AntiqueAtlas.id("clouds"));
+		} else {
+			cachedEmptyTile = null;
+		}
+		emptyTileReady = true;
+	}
+
+	private static void seedTrackedAtlases() {
+		for (Map.Entry<WorldAtlasData, CaveAtlasData> entry : DATA.entrySet()) {
+			seedFromWorld(entry.getKey(), entry.getValue());
+		}
+	}
+
+	private static void drainTerrainUpdates() {
+		int remaining = 256;
+		boolean processed = false;
+		while (remaining > 0) {
+			TerrainUpdate update = PENDING_TERRAIN_UPDATES.poll();
+			if (update == null) break;
+			CaveAtlasData data = DATA.get(update.atlasData());
+			if (data == null) continue;
+			data.touchDimension(update.summary().dimension());
+			long[] positions = update.chunkPositions();
+			int take = Math.min(remaining, positions.length);
+			for (int i = 0; i < take; i++) {
+				data.onTerrainChunkUpdated(new ChunkPos(positions[i]));
+				remaining--;
+				processed = true;
+			}
+			if (take < positions.length) {
+				long[] rest = new long[positions.length - take];
+				System.arraycopy(positions, take, rest, 0, rest.length);
+				PENDING_TERRAIN_UPDATES.add(new TerrainUpdate(update.atlasData(), update.summary(), rest));
+				break;
+			}
+		}
+		if (processed) CaveMapRenderer.invalidateBandCache();
+	}
+
 	private static void finishTransitionIfDone(MinecraftClient client) {
 		if (transitionStartNanos <= 0L || System.nanoTime() - transitionStartNanos < TRANSITION_NANOS) return;
 		transitionStartNanos = 0L;
@@ -443,6 +515,9 @@ public final class CavernsAtlas {
 		ClientPlayNetworkHandler handler = client.getNetworkHandler();
 		if (handler == null) return;
 		finishTransitionIfDone(client);
+		refreshEmptyTile();
+		drainTerrainUpdates();
+		seedTrackedAtlases();
 
 		RegistryKey<World> playerDim = client.world.getRegistryKey();
 		if (lastPlayerDimension != null && !lastPlayerDimension.equals(playerDim)) {
@@ -506,7 +581,6 @@ public final class CavernsAtlas {
 		WorldAtlasData atlasData = WorldAtlasData.getOrCreate(dimension);
 		CaveAtlasData data = data(atlasData);
 		data.touchDimension(dimension);
-		seedFromWorld(atlasData, data);
 
 		ChunkPos center = screenCenterChunk(screen);
 		int radius = bookViewChunkRadius(screen);
@@ -522,6 +596,9 @@ public final class CavernsAtlas {
 		CaveMapRenderer.reset();
 		clearSnapshotState();
 		lastPlayerDimension = null;
+		PENDING_TERRAIN_UPDATES.clear();
+		cachedEmptyTile = null;
+		emptyTileReady = false;
 	}
 
 	private static @Nullable TileTexture emptyTile() {

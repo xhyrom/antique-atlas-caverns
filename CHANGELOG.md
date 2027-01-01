@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.2
+
+- Reworked automatic cave detection to follow Xaero's roof scan: sky-light rejection, client-side surface heightmap bounds, feet+1 upward scan, solid-roof predicate, configurable 3x3 roof and 1 second toggle delay
+- Fixed the HUD cave layer activating with stale or empty snapshots; it now switches once the center ring is baked, fills the viewport progressively, keeps the previous slice during transitions, and prefetches neighbor Y buckets
+- Made cave profile scanning demand-driven and time-sliced, with center-first area ordering and per-tile dirty region uploads
+- Bounded region texture memory across layers, initialized full region textures on creation, and cached band chunks and renderer scratch state
+- Coalesced durable region cache writes, bounded loaded region caches, and retried corrupt cache files
+- Trimmed per-tile atlas override overhead, coalesced terrain update handling, and cached cave overlay state
+
+
 ## 0.1.1
 
 - Moved cave region cache reads and writes to a background IO thread so the client thread never stalls on gzip disk IO

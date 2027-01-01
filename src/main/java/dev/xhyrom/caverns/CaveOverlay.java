@@ -29,6 +29,17 @@ public final class CaveOverlay implements AtlasOverlay {
 	private static final int BADGE_BACKGROUND = 0xB02B1A12;
 
 	private final CurrentBinding<AtlasScreen, BookmarkButton> buttons = new CurrentBinding<>();
+	private static @Nullable BookmarkButton cachedButton;
+	private static boolean cachedButtonSupported;
+	private static boolean cachedButtonSelected;
+	private static boolean cachedButtonClipped;
+	private static @Nullable CaveLayer cachedButtonLayer;
+	private static @Nullable CaveLayer cachedIconLayer;
+	private static @Nullable Text cachedLabel;
+	private static @Nullable String cachedLabelModeId;
+	private static int cachedLabelY = Integer.MIN_VALUE;
+	private static int cachedLabelRange = Integer.MIN_VALUE;
+	private static int cachedLabelWidth;
 
 	private static Identifier iconFor(@Nullable CaveLayer layer) {
 		if (layer == null) return SURFACE_ICON;
@@ -66,11 +77,24 @@ public final class CaveOverlay implements AtlasOverlay {
 
 		BookmarkButton button = buttons.get(screen);
 		if (button != null) {
-			button.isClipped = !supported;
-			if (supported) {
-				button.setSelected(active && effective);
-				button.setIconTexture(iconFor(layer));
-				button.setTitle(TITLE);
+			boolean clipped = !supported;
+			boolean selected = supported && active && effective;
+			if (button != cachedButton || cachedButtonClipped != clipped || cachedButtonSupported != supported
+				|| cachedButtonSelected != selected || cachedButtonLayer != layer) {
+				button.isClipped = clipped;
+				if (supported) {
+					button.setSelected(selected);
+					button.setTitle(TITLE);
+				}
+				if (cachedIconLayer != layer) {
+					button.setIconTexture(iconFor(layer));
+					cachedIconLayer = layer;
+				}
+				cachedButton = button;
+				cachedButtonClipped = clipped;
+				cachedButtonSupported = supported;
+				cachedButtonSelected = selected;
+				cachedButtonLayer = layer;
 			}
 		}
 
@@ -79,22 +103,28 @@ public final class CaveOverlay implements AtlasOverlay {
 		CaveMapRenderer.draw(screen, context.context());
 
 		AtlasMode mode = CavernsAtlas.currentMode();
-		Text label;
-		if (layer.selector() instanceof CaveLayer.PlayerY) {
-			MinecraftClient client = MinecraftClient.getInstance();
-			int playerY = client.player == null ? 0 : client.player.getBlockY();
-			int range = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
-			label = Text.translatable(mode.translationKey(), playerY, range);
-		} else {
-			label = Text.translatable(mode.translationKey());
+		MinecraftClient client = MinecraftClient.getInstance();
+		int range = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
+		int labelY = layer.selector() instanceof CaveLayer.PlayerY
+			? CavernsAtlas.badgeLabelY(screen.dim(), client.player == null ? 0 : client.player.getBlockY())
+			: 0;
+		if (cachedLabel == null || cachedLabelModeId == null || !cachedLabelModeId.equals(mode.id())
+			|| cachedLabelY != labelY || cachedLabelRange != range) {
+			cachedLabelModeId = mode.id();
+			cachedLabelY = labelY;
+			cachedLabelRange = range;
+			cachedLabel = layer.selector() instanceof CaveLayer.PlayerY
+				? Text.translatable(mode.translationKey(), labelY, range)
+				: Text.translatable(mode.translationKey());
+			cachedLabelWidth = client.textRenderer.getWidth(cachedLabel);
 		}
 
-		TextRenderer textRenderer = MinecraftClient.getInstance().textRenderer;
+		TextRenderer textRenderer = client.textRenderer;
 		int x = AtlasRenderer.MAP_BORDER_WIDTH + 6;
 		int y = AtlasRenderer.MAP_BORDER_HEIGHT + 6;
-		int width = textRenderer.getWidth(label);
+		int width = cachedLabelWidth;
 		int height = textRenderer.fontHeight;
 		context.context().fill(x - 4, y - 3, x + width + 4, y + height + 3, BADGE_BACKGROUND);
-		context.context().drawText(textRenderer, label, x, y, BADGE_TEXT_COLOR, true);
+		context.context().drawText(textRenderer, cachedLabel, x, y, BADGE_TEXT_COLOR, true);
 	}
 }
