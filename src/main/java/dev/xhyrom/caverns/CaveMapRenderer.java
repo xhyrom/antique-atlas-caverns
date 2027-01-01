@@ -1,6 +1,7 @@
 package dev.xhyrom.caverns;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.xhyrom.caverns.core.CaveCellGrid;
 import dev.xhyrom.caverns.core.CaveLayer;
 import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.ChunkSliceProfile;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -48,11 +50,16 @@ public final class CaveMapRenderer {
 	private static final int REGION_PIXELS = RegionPos.BLOCK_SIZE;
 	private static final int TOP_Y = 999;
 	private static final int INK_RED = 51;
-	private static final int INK_ALPHA = 0xFF000000;
-
 	private static final int MAX_REGION_TEXTURES = 32;
 	private static final int MAX_PLAYER_Y_TEXTURES = 24;
+	private static final int MAX_BAND_CACHE = 64;
+
 	private static final Map<BucketKey, Bucket> BUCKETS = new LinkedHashMap<>();
+	private static final Map<BandCacheKey, BandChunkData> BAND_CACHE = new LinkedHashMap<>(32, 0.75F, true);
+	private static final Map<Biome, Integer> BIOME_CLASSES = new IdentityHashMap<>();
+	private static final Map<Block, Boolean> BLOCK_DEEPSLATE = new IdentityHashMap<>();
+	private static final SliceView VIEW = new SliceView();
+	private static final CaveCellGrid GRID = new CaveCellGrid();
 	private static int totalTextures;
 	private static double lastViewMinX = Double.NEGATIVE_INFINITY;
 	private static double lastViewMinZ = Double.NEGATIVE_INFINITY;
@@ -63,6 +70,9 @@ public final class CaveMapRenderer {
 	}
 
 	private record BucketKey(RegistryKey<World> dimension, String layerId, int playerY) {
+	}
+
+	private record BandCacheKey(RegistryKey<World> dimension, int minY, int maxY, long chunkPos) {
 	}
 
 	private static final class RegionTexture {
@@ -80,9 +90,8 @@ public final class CaveMapRenderer {
 		final LinkedHashMap<RegionPos, RegionTexture> regions = new LinkedHashMap<>(16, 0.75F, true);
 	}
 
-	private record Cell(boolean unknown, boolean open, String blockId, String biomeId, byte fluid, int floorY, int distance) {
-		static final Cell UNKNOWN = new Cell(true, false, "", "", ChunkSliceProfile.FLUID_NONE, 0, 0);
-		static final Cell ROCK = new Cell(false, false, "", "", ChunkSliceProfile.FLUID_NONE, 0, 0);
+	public static void invalidateBandCache() {
+		BAND_CACHE.clear();
 	}
 
 	public static boolean bakeChunk(RegistryKey<World> dimension, @Nullable WorldSummary summary, CaveLayer layer, ChunkPos pos, int playerY) {
@@ -92,21 +101,23 @@ public final class CaveMapRenderer {
 
 		if (profileLayer) {
 			if (CaveSliceStore.getProfile(dimension, pos) == null) return false;
-		} else if (!(layer.selector() instanceof CaveLayer.Band band)) {
+		} else if (!(layer.selector() instanceof CaveLayer.Band)) {
 			return false;
-		} else {
-			if (summary == null || summary.terrain() == null || summary.terrain().get(pos) == null) return false;
+		} else if (summary == null || summary.terrain() == null || summary.terrain().get(pos) == null) {
+			return false;
 		}
 
-		SliceView view = new SliceView(dimension, summary, layer, playerY);
-		Cell[][] grid = new Cell[20][20];
+		SliceView view = VIEW;
+		view.reset(dimension, summary, layer, playerY, pos);
+		GRID.clear();
 		int startX = pos.getStartX();
 		int startZ = pos.getStartZ();
-		for (int gz = 0; gz < 20; gz++) {
-			for (int gx = 0; gx < 20; gx++) {
-				grid[gz][gx] = view.cellAt(startX - 2 + gx, startZ - 2 + gz);
+		for (int gz = 0; gz < CaveCellGrid.SIZE; gz++) {
+			for (int gx = 0; gx < CaveCellGrid.SIZE; gx++) {
+				GRID.set(gx, gz, view.cellAt(startX - 2 + gx, startZ - 2 + gz));
 			}
 		}
+		GRID.computeNearSolid(2);
 
 		RegionPos regionPos = RegionPos.of(pos);
 		BucketKey key = new BucketKey(dimension, layer.id(), yTag);
@@ -120,8 +131,8 @@ public final class CaveMapRenderer {
 			for (int x = 0; x < 16; x++) {
 				int worldX = startX + x;
 				int worldZ = startZ + z;
-				int alpha = inkAlpha(grid[z + 2][x + 2], grid, x + 2, z + 2, worldX, worldZ);
-				texture.getImage().setColor(baseX + x, baseZ + z, (alpha << 24) | (0 << 16) | (0 << 8) | INK_RED);
+				int alpha = inkAlpha(GRID.get(x + 2, z + 2), GRID, x + 2, z + 2, worldX, worldZ);
+				texture.getImage().setColor(baseX + x, baseZ + z, (alpha << 24) | INK_RED);
 			}
 		}
 
@@ -129,38 +140,30 @@ public final class CaveMapRenderer {
 		return true;
 	}
 
-	private static int inkAlpha(Cell cell, Cell[][] grid, int gx, int gz, int worldX, int worldZ) {
-		if (cell.unknown()) return 0;
+	private static int inkAlpha(long cell, CaveCellGrid grid, int gx, int gz, int worldX, int worldZ) {
+		if (CaveCellGrid.isUnknown(cell)) return 0;
 		int n = hash8(worldX, worldZ);
 
-		if (!cell.open()) {
+		if (!CaveCellGrid.isOpen(cell)) {
 			if (n < 6) return 40 + n * 5;
 			if (n == 6) return 90;
 			return 0;
 		}
 
-		boolean edge = isKnownSolid(grid, gx + 1, gz) || isKnownSolid(grid, gx - 1, gz) || isKnownSolid(grid, gx, gz + 1) || isKnownSolid(grid, gx, gz - 1);
+		boolean edge = grid.isKnownSolid(gx + 1, gz) || grid.isKnownSolid(gx - 1, gz)
+			|| grid.isKnownSolid(gx, gz + 1) || grid.isKnownSolid(gx, gz - 1);
 		if (edge) return 235;
 
-		boolean near = false;
-		for (int dz = -2; dz <= 2 && !near; dz++) {
-			for (int dx = -2; dx <= 2; dx++) {
-				if (dx == 0 && dz == 0) continue;
-				if (isKnownSolid(grid, gx + dx, gz + dz)) {
-					near = true;
-					break;
-				}
-			}
-		}
-
+		boolean near = grid.nearSolid(gx, gz);
 		int alpha;
-		if (cell.fluid() == ChunkSliceProfile.FLUID_WATER) {
+		int fluid = CaveCellGrid.fluid(cell);
+		if (fluid == ChunkSliceProfile.FLUID_WATER) {
 			alpha = Math.floorMod(worldZ + Math.floorDiv(worldX, 2), 2) == 0 && n < 170 ? 150 : (n < 12 ? 90 : 0);
-		} else if (cell.fluid() == ChunkSliceProfile.FLUID_LAVA) {
+		} else if (fluid == ChunkSliceProfile.FLUID_LAVA) {
 			alpha = n < 50 ? 200 : (near ? 80 : 0);
 		} else {
-			String biome = cell.biomeId();
-			if ("minecraft:lush_caves".equals(biome)) {
+			int biomeClass = CaveCellGrid.biomeClass(cell);
+			if (biomeClass == 1) {
 				if (n < 45) {
 					alpha = 170;
 				} else if (Math.floorMod(worldX + worldZ * 3, 5) == 0) {
@@ -168,51 +171,43 @@ public final class CaveMapRenderer {
 				} else {
 					alpha = near ? 55 : 0;
 				}
-			} else if ("minecraft:dripstone_caves".equals(biome)) {
+			} else if (biomeClass == 2) {
 				if ((Math.floorMod(worldX, 3) == 0 && Math.floorMod(worldZ, 2) == 0) || n < 22) {
 					alpha = 145;
 				} else {
 					alpha = near ? 65 : 0;
 				}
-			} else if ("minecraft:deep_dark".equals(biome)) {
+			} else if (biomeClass == 3) {
 				if (Math.floorMod(worldX + worldZ, 3) == 0 && n < 190) {
 					alpha = 120;
 				} else {
 					alpha = n < 16 ? 170 : 0;
 				}
-			} else {
-				boolean deep = cell.floorY() <= 0 || cell.blockId().contains("deepslate");
-				if (deep) {
-					if (near && Math.floorMod(worldX + worldZ, 2) == 0) {
-						alpha = 85;
-					} else if (Math.floorMod(worldX + worldZ, 3) == 0 && n < 170) {
-						alpha = 110;
-					} else {
-						alpha = n < 14 ? 150 : 0;
-					}
-				} else if (near && Math.floorMod(worldX + worldZ, 2) == 0) {
-					alpha = 65;
-				} else if (near && n < 85) {
-					alpha = 40;
-				} else if (n < 12) {
-					alpha = 140;
+			} else if (CaveCellGrid.deep(cell)) {
+				if (near && Math.floorMod(worldX + worldZ, 2) == 0) {
+					alpha = 85;
+				} else if (Math.floorMod(worldX + worldZ, 3) == 0 && n < 170) {
+					alpha = 110;
 				} else {
-					alpha = n < 28 ? 40 : 0;
+					alpha = n < 14 ? 150 : 0;
 				}
+			} else if (near && Math.floorMod(worldX + worldZ, 2) == 0) {
+				alpha = 65;
+			} else if (near && n < 85) {
+				alpha = 40;
+			} else if (n < 12) {
+				alpha = 140;
+			} else {
+				alpha = n < 28 ? 40 : 0;
 			}
 		}
 
-		if (cell.distance() > 1 && alpha > 0) {
-			int fade = Math.max(55, 100 - (cell.distance() - 1) * 5);
+		int distance = CaveCellGrid.distance(cell);
+		if (distance > 1 && alpha > 0) {
+			int fade = Math.max(55, 100 - (distance - 1) * 5);
 			alpha = alpha * fade / 100;
 		}
 		return alpha;
-	}
-
-	private static boolean isKnownSolid(Cell[][] grid, int gx, int gz) {
-		if (gx < 0 || gz < 0 || gx >= 20 || gz >= 20) return false;
-		Cell cell = grid[gz][gx];
-		return !cell.unknown() && !cell.open();
 	}
 
 	private static int hash8(int x, int z) {
@@ -222,118 +217,154 @@ public final class CaveMapRenderer {
 		return h & 255;
 	}
 
+	private static int biomeClass(@Nullable Biome biome, Registry<Biome> registry) {
+		if (biome == null) return 0;
+		Integer cached = BIOME_CLASSES.get(biome);
+		if (cached != null) return cached;
+		String path = registry.getId(biome).getPath();
+		int value = switch (path) {
+			case "lush_caves" -> 1;
+			case "dripstone_caves" -> 2;
+			case "deep_dark" -> 3;
+			default -> 0;
+		};
+		BIOME_CLASSES.put(biome, value);
+		return value;
+	}
+
+	private static boolean blockDeepslate(@Nullable Block block) {
+		if (block == null) return false;
+		Boolean cached = BLOCK_DEEPSLATE.get(block);
+		if (cached != null) return cached;
+		boolean value = Registries.BLOCK.getId(block).getPath().contains("deepslate");
+		BLOCK_DEEPSLATE.put(block, value);
+		return value;
+	}
+
 	private static final class SliceView {
-		private final RegistryKey<World> dimension;
-		private final @Nullable WorldSummary summary;
-		private final CaveLayer layer;
-		private final int playerY;
+		private RegistryKey<World> dimension;
+		private @Nullable WorldSummary summary;
+		private CaveLayer layer;
+		private int playerY;
+		private int playerYRange;
+		private boolean playerYLayer;
+		private boolean allDepthsLayer;
+		private int baseChunkX;
+		private int baseChunkZ;
+		private final boolean[] explored = new boolean[9];
 		private final Map<Long, ChunkSliceProfile> profiles = new HashMap<>();
 		private final Set<Long> missingProfiles = new HashSet<>();
 		private final Map<Long, BandChunkData> bandChunks = new HashMap<>();
 		private final Set<Long> missingBandChunks = new HashSet<>();
-		private final Map<Block, String> blockNames = new IdentityHashMap<>();
-		private final Map<Biome, Identifier> biomeNames = new IdentityHashMap<>();
+		private final Map<ChunkSliceProfile, byte[]> profileBiomeClasses = new IdentityHashMap<>();
+		private final Map<ChunkSliceProfile, boolean[]> profileBlockDeepslate = new IdentityHashMap<>();
 
-		private SliceView(RegistryKey<World> dimension, @Nullable WorldSummary summary, CaveLayer layer, int playerY) {
+		private void reset(RegistryKey<World> dimension, @Nullable WorldSummary summary, CaveLayer layer, int playerY, ChunkPos centerChunk) {
 			this.dimension = dimension;
 			this.summary = summary;
 			this.layer = layer;
 			this.playerY = playerY;
+			this.playerYRange = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
+			this.playerYLayer = layer.selector() instanceof CaveLayer.PlayerY;
+			this.allDepthsLayer = layer.selector() instanceof CaveLayer.AllDepths;
+			this.baseChunkX = centerChunk.x;
+			this.baseChunkZ = centerChunk.z;
+			for (int dz = -1; dz <= 1; dz++) {
+				for (int dx = -1; dx <= 1; dx++) {
+					explored[(dz + 1) * 3 + (dx + 1)] = CavernsAtlas.isExplored(dimension, ChunkPos.toLong(centerChunk.x + dx, centerChunk.z + dz));
+				}
+			}
+			profiles.clear();
+			missingProfiles.clear();
+			bandChunks.clear();
+			missingBandChunks.clear();
+			profileBiomeClasses.clear();
+			profileBlockDeepslate.clear();
 		}
 
-		private Cell cellAt(int worldX, int worldZ) {
+		private boolean explored(int chunkX, int chunkZ) {
+			int dx = chunkX - baseChunkX;
+			int dz = chunkZ - baseChunkZ;
+			if (dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
+				return explored[(dz + 1) * 3 + (dx + 1)];
+			}
+			return CavernsAtlas.isExplored(dimension, ChunkPos.toLong(chunkX, chunkZ));
+		}
+
+		private long cellAt(int worldX, int worldZ) {
 			int chunkX = worldX >> 4;
 			int chunkZ = worldZ >> 4;
 			int localX = worldX & 15;
 			int localZ = worldZ & 15;
-			if (!CavernsAtlas.isExplored(dimension, new ChunkPos(chunkX, chunkZ))) {
-				return Cell.UNKNOWN;
-			}
+			if (!explored(chunkX, chunkZ)) return CaveCellGrid.unknownCell();
 
-			if (layer.selector() instanceof CaveLayer.PlayerY || layer.selector() instanceof CaveLayer.AllDepths) {
+			if (playerYLayer || allDepthsLayer) {
 				long key = ChunkPos.toLong(chunkX, chunkZ);
-				ChunkSliceProfile profile;
-				if (missingProfiles.contains(key)) {
-					return Cell.UNKNOWN;
-				}
-				profile = profiles.get(key);
+				if (missingProfiles.contains(key)) return CaveCellGrid.unknownCell();
+				ChunkSliceProfile profile = profiles.get(key);
 				if (profile == null) {
 					profile = CaveSliceStore.getProfile(dimension, new ChunkPos(chunkX, chunkZ));
 					if (profile == null) {
 						missingProfiles.add(key);
-						return Cell.UNKNOWN;
+						return CaveCellGrid.unknownCell();
 					}
 					profiles.put(key, profile);
 				}
-				if (layer.selector() instanceof CaveLayer.PlayerY) {
-					int range = Math.max(0, Math.min(24, CavernsConfig.INSTANCE.playerYRange));
-					ChunkSliceProfile.SpanMatch match = profile.matchNear(localX, localZ, playerY, range);
-					if (match == null) {
-						return Cell.ROCK;
+				byte[] biomeClasses = profileBiomeClasses.computeIfAbsent(profile, SliceView::computeBiomeClasses);
+				boolean[] blockDeep = profileBlockDeepslate.computeIfAbsent(profile, SliceView::computeBlockDeepslate);
+				if (playerYLayer) {
+					ChunkSliceProfile.Span best = null;
+					int bestDistance = Integer.MAX_VALUE;
+					for (ChunkSliceProfile.Span span : profile.columns()[localX * 16 + localZ]) {
+						int lowestFeet = span.floorY() + 1;
+						int highestFeet = span.ceilingY() - 2;
+						int distance;
+						if (span.containsFeet(playerY)) {
+							distance = 0;
+						} else if (playerY < lowestFeet) {
+							distance = lowestFeet - playerY;
+						} else {
+							distance = playerY - highestFeet;
+						}
+						if (distance <= playerYRange && distance < bestDistance) {
+							best = span;
+							bestDistance = distance;
+						}
 					}
-					ChunkSliceProfile.Span span = match.span();
-					return new Cell(
-						false,
-						true,
-						profile.blocks()[span.block()],
-						profile.biomes()[span.biome()],
-						span.fluid(),
-						span.floorY(),
-						match.distance()
-					);
+					if (best == null) return CaveCellGrid.rockCell();
+					boolean deep = best.floorY() <= 0 || blockDeep[best.block()];
+					return CaveCellGrid.cell(false, true, best.fluid(), biomeClasses[best.biome()], deep, bestDistance, best.floorY());
 				}
 				ChunkSliceProfile.Span span = profile.largestSpan(localX, localZ);
-				if (span == null) {
-					return Cell.ROCK;
-				}
-				return new Cell(
-					false,
-					true,
-					profile.blocks()[span.block()],
-					profile.biomes()[span.biome()],
-					span.fluid(),
-					span.floorY(),
-					0
-				);
+				if (span == null) return CaveCellGrid.rockCell();
+				boolean deep = span.floorY() <= 0 || blockDeep[span.block()];
+				return CaveCellGrid.cell(false, true, span.fluid(), biomeClasses[span.biome()], deep, 0, span.floorY());
 			}
-			CaveLayer.Band band = (CaveLayer.Band) layer.selector();
+
 			long key = ChunkPos.toLong(chunkX, chunkZ);
-			if (missingBandChunks.contains(key)) {
-				return Cell.ROCK;
-			}
+			if (missingBandChunks.contains(key)) return CaveCellGrid.rockCell();
 			BandChunkData data = bandChunks.get(key);
 			if (data == null) {
 				data = loadBandChunk(chunkX, chunkZ);
 				if (data == null) {
 					missingBandChunks.add(key);
-					return Cell.ROCK;
+					return CaveCellGrid.rockCell();
 				}
 				bandChunks.put(key, data);
 			}
-			if (data.raw == null || !data.raw.exists().get(localX * 16 + localZ)) {
-				return Cell.ROCK;
-			}
+			if (data.raw == null || !data.raw.exists().get(localX * 16 + localZ)) return CaveCellGrid.rockCell();
+			CaveLayer.Band band = (CaveLayer.Band) layer.selector();
 			int i = localX * 16 + localZ;
-			boolean deep = band.maxY() <= 0;
+			boolean bandDeep = band.maxY() <= 0;
 			int waterDepth = data.raw.waterDepths()[i];
-			if (!deep && waterDepth > 0) {
-				return Cell.ROCK;
-			}
+			if (!bandDeep && waterDepth > 0) return CaveCellGrid.rockCell();
 			int floorY = TOP_Y - data.raw.depths()[i];
 			Block block = data.blockPalette.get(data.raw.blocks()[i]);
 			Biome biome = data.biomePalette.get(data.raw.biomes()[i]);
-			String blockId = block == null ? "minecraft:stone" : blockNames.computeIfAbsent(block, b -> Registries.BLOCK.getId(b).toString());
-			Registry<Biome> biomeRegistry = data.biomeRegistry;
-			Identifier biomeId = biome == null ? null : biomeNames.computeIfAbsent(biome, b -> biomeRegistry.getId(b));
-			return new Cell(
-				false,
-				true,
-				blockId,
-				biomeId == null ? "" : biomeId.toString(),
-				!deep ? ChunkSliceProfile.FLUID_NONE : (waterDepth > 0 ? ChunkSliceProfile.FLUID_WATER : ChunkSliceProfile.FLUID_NONE),
-				floorY,
-				0
-			);
+			byte fluid = !bandDeep ? ChunkSliceProfile.FLUID_NONE
+				: (waterDepth > 0 ? ChunkSliceProfile.FLUID_WATER : ChunkSliceProfile.FLUID_NONE);
+			boolean deep = bandDeep || blockDeepslate(block);
+			return CaveCellGrid.cell(false, true, fluid, biomeClass(biome, data.biomeRegistry), deep, 0, floorY);
 		}
 
 		private @Nullable BandChunkData loadBandChunk(int chunkX, int chunkZ) {
@@ -341,14 +372,49 @@ public final class CaveMapRenderer {
 			WorldTerrain terrain = summary.terrain();
 			if (terrain == null) return null;
 			CaveLayer.Band band = (CaveLayer.Band) layer.selector();
-			ChunkPos pos = new ChunkPos(chunkX, chunkZ);
+			long chunkPos = ChunkPos.toLong(chunkX, chunkZ);
+			BandCacheKey cacheKey = new BandCacheKey(dimension, band.minY(), band.maxY(), chunkPos);
+			BandChunkData cached = BAND_CACHE.get(cacheKey);
+			if (cached != null) return cached;
+			ChunkPos pos = new ChunkPos(chunkPos);
 			ChunkSummary chunk = terrain.get(pos);
 			if (chunk == null) return null;
 			RegistryPalette<Biome>.ValueView biomePalette = terrain.getBiomePalette(pos);
 			RegistryPalette<Block>.ValueView blockPalette = terrain.getBlockPalette(pos);
-			Registry<Biome> biomeRegistry = biomePalette.registry();
 			LayerSummary.Raw raw = chunk.toSingleLayer(band.minY(), band.maxY(), TOP_Y);
-			return new BandChunkData(raw, biomePalette, blockPalette, biomeRegistry);
+			BandChunkData data = new BandChunkData(raw, biomePalette, blockPalette, biomePalette.registry());
+			BAND_CACHE.put(cacheKey, data);
+			if (BAND_CACHE.size() > MAX_BAND_CACHE) {
+				Iterator<BandCacheKey> iterator = BAND_CACHE.keySet().iterator();
+				if (iterator.hasNext()) {
+					iterator.next();
+					iterator.remove();
+				}
+			}
+			return data;
+		}
+
+		private static byte[] computeBiomeClasses(ChunkSliceProfile profile) {
+			String[] biomes = profile.biomes();
+			byte[] result = new byte[biomes.length];
+			for (int i = 0; i < biomes.length; i++) {
+				result[i] = switch (biomes[i]) {
+					case "minecraft:lush_caves" -> 1;
+					case "minecraft:dripstone_caves" -> 2;
+					case "minecraft:deep_dark" -> 3;
+					default -> 0;
+				};
+			}
+			return result;
+		}
+
+		private static boolean[] computeBlockDeepslate(ChunkSliceProfile profile) {
+			String[] blocks = profile.blocks();
+			boolean[] result = new boolean[blocks.length];
+			for (int i = 0; i < blocks.length; i++) {
+				result[i] = blocks[i].contains("deepslate");
+			}
+			return result;
 		}
 	}
 
@@ -386,7 +452,7 @@ public final class CaveMapRenderer {
 		double maxWorldX = screen.screenXToWorldX(screen.getGuiX() + AtlasRenderer.MAP_BORDER_WIDTH + screen.mapWidth());
 		double minWorldZ = screen.screenYToWorldZ(screen.getGuiY() + AtlasRenderer.MAP_BORDER_HEIGHT);
 		double maxWorldZ = screen.screenYToWorldZ(screen.getGuiY() + AtlasRenderer.MAP_BORDER_HEIGHT + screen.mapHeight());
-		setViewportBounds(dimension, minWorldX, minWorldZ, maxWorldX, maxWorldZ);
+		setViewportBounds(minWorldX, minWorldZ, maxWorldX, maxWorldZ);
 		evictOtherNonPlayerLayers(dimension, layer.id());
 		trimNonPlayerToViewport(dimension, layer.id());
 
@@ -473,7 +539,7 @@ public final class CaveMapRenderer {
 										double minX, double minZ, double maxX, double maxZ) {
 		int shownY = CavernsAtlas.displayedPlayerY(dimension);
 		if (shownY == Integer.MIN_VALUE) return;
-		setViewportBounds(dimension, minX, minZ, maxX, maxZ);
+		setViewportBounds(minX, minZ, maxX, maxZ);
 		evictOtherNonPlayerLayers(dimension, CaveLayers.PLAYER_Y.id());
 
 		float progress = CavernsAtlas.playerYTransitionProgress();
@@ -545,7 +611,7 @@ public final class CaveMapRenderer {
 		}
 	}
 
-	private static void setViewportBounds(RegistryKey<World> dimension, double minX, double minZ, double maxX, double maxZ) {
+	private static void setViewportBounds(double minX, double minZ, double maxX, double maxZ) {
 		lastViewMinX = minX;
 		lastViewMinZ = minZ;
 		lastViewMaxX = maxX;
@@ -647,15 +713,13 @@ public final class CaveMapRenderer {
 	}
 
 	public static void reset() {
-		for (Map.Entry<BucketKey, Bucket> entry : new ArrayList<>(BUCKETS.entrySet())) {
-			Bucket bucket = entry.getValue();
+		for (Bucket bucket : BUCKETS.values()) {
 			for (RegionTexture region : bucket.regions.values()) {
 				MinecraftClient.getInstance().getTextureManager().destroyTexture(region.id);
-				totalTextures--;
 			}
-			bucket.regions.clear();
 		}
 		BUCKETS.clear();
+		BAND_CACHE.clear();
 		totalTextures = 0;
 	}
 

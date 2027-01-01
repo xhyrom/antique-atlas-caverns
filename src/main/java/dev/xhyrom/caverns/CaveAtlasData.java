@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 public final class CaveAtlasData {
+	private static final long BAKE_BUDGET_NANOS = 2_000_000L;
 	private final LongOpenHashSet explored = new LongOpenHashSet();
 	private final Set<Key> ensuredKeys = new HashSet<>();
 	private final Map<Key, LongWorkQueue> queues = new HashMap<>();
@@ -286,8 +287,11 @@ public final class CaveAtlasData {
 		if (dim == null) return;
 		LongOpenHashSet done = baked.computeIfAbsent(key, ignored -> new LongOpenHashSet());
 		Viewport viewport = viewports.get(key);
-		for (int i = 0; i < limit; i++) {
-			if (queue.isEmpty()) break;
+		long budgetStartNanos = System.nanoTime();
+		int attempts = 0;
+		while (attempts < limit && !queue.isEmpty()) {
+			if (attempts > 0 && System.nanoTime() - budgetStartNanos >= BAKE_BUDGET_NANOS) break;
+			attempts++;
 			long packed = queue.pollLong();
 			if (viewport != null) {
 				int x = ChunkPos.getPackedX(packed);

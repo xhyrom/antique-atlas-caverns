@@ -149,6 +149,7 @@ public final class CavernsAtlas {
 		CaveAtlasData data = data(atlasData);
 		seedFromWorld(atlasData, data);
 		data.onTerrainUpdated(summary, chunks);
+		CaveMapRenderer.invalidateBandCache();
 	}
 
 	public static void onProfileScanned(RegistryKey<World> dimension, ChunkPos pos) {
