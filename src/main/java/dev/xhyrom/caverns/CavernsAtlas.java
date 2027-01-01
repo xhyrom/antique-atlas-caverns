@@ -102,7 +102,7 @@ public final class CavernsAtlas {
 		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
 		if (atlasData == null) return false;
 		CaveAtlasData data = DATA.get(atlasData);
-		return data != null && data.explored().contains(pos);
+		return data != null && data.isExplored(pos);
 	}
 
 	private static CaveAtlasData data(WorldAtlasData atlasData) {

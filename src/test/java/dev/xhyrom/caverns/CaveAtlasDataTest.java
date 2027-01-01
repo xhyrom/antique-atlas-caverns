@@ -27,7 +27,6 @@ class CaveAtlasDataTest {
 				explored.add(new ChunkPos(x, z));
 			}
 		}
-		// an explored chunk outside the area
 		explored.add(new ChunkPos(20, 20));
 		data.addExplored(explored);
 
@@ -42,6 +41,28 @@ class CaveAtlasDataTest {
 	}
 
 	@Test
+	void ensurePlayerYAreaQueuesCenterFirst() {
+		CaveAtlasData data = new CaveAtlasData();
+		data.touchDimension(OVERWORLD);
+		List<ChunkPos> explored = new ArrayList<>();
+		for (int x = -1; x <= 1; x++) {
+			for (int z = -1; z <= 1; z++) {
+				explored.add(new ChunkPos(x, z));
+			}
+		}
+		data.addExplored(explored);
+		data.ensurePlayerYArea(null, 10, new ChunkPos(0, 0), 1, pos -> true);
+
+		assertEquals(ChunkPos.toLong(0, 0), data.pollNextPlayerY(10));
+		for (int i = 1; i < 9; i++) {
+			long next = data.pollNextPlayerY(10);
+			int dx = Math.abs(ChunkPos.getPackedX(next));
+			int dz = Math.abs(ChunkPos.getPackedZ(next));
+			assertEquals(1, Math.max(dx, dz));
+		}
+	}
+
+	@Test
 	void ensurePlayerYAreaDoesNotRequeueBakedChunks() {
 		CaveAtlasData data = new CaveAtlasData();
 		data.touchDimension(OVERWORLD);
@@ -50,13 +71,44 @@ class CaveAtlasDataTest {
 		data.ensurePlayerYArea(null, 10, new ChunkPos(0, 0), 1, pos -> true);
 		assertEquals(2, data.pendingPlayerY(10));
 
-		// Simulate both chunks having been baked for this bucket.
 		data.drainPlayerY(10);
 		data.markPlayerYBaked(10, new ChunkPos(0, 0));
 		data.markPlayerYBaked(10, new ChunkPos(1, 0));
 		data.ensurePlayerYArea(null, 10, new ChunkPos(0, 0), 1, pos -> true);
 
 		assertEquals(0, data.pendingPlayerY(10));
+	}
+
+	@Test
+	void requeueAroundSkipsOffscreenUnbakedChunks() {
+		CaveAtlasData data = new CaveAtlasData();
+		data.touchDimension(OVERWORLD);
+		data.addExplored(List.of(new ChunkPos(0, 0), new ChunkPos(1, 0), new ChunkPos(2, 0)));
+		data.ensurePlayerYArea(null, 10, new ChunkPos(0, 0), 1, pos -> true);
+		data.drainPlayerY(10);
+		data.markPlayerYBaked(10, new ChunkPos(0, 0));
+		data.markPlayerYBaked(10, new ChunkPos(1, 0));
+
+		data.onProfileChanged(new ChunkPos(1, 0));
+
+		assertTrue(data.pendingContainsPlayerY(10, new ChunkPos(0, 0)));
+		assertTrue(data.pendingContainsPlayerY(10, new ChunkPos(1, 0)));
+		assertFalse(data.pendingContainsPlayerY(10, new ChunkPos(2, 0)));
+	}
+
+	@Test
+	void exploredVersionBumpsOnlyOnNewChunks() {
+		CaveAtlasData data = new CaveAtlasData();
+		int start = data.exploredVersion();
+		data.addExplored(List.of(new ChunkPos(0, 0)));
+		int afterFirst = data.exploredVersion();
+		assertTrue(afterFirst > start);
+
+		data.addExplored(List.of(new ChunkPos(0, 0)));
+		assertEquals(afterFirst, data.exploredVersion());
+
+		data.addExplored(List.of(new ChunkPos(1, 0)));
+		assertTrue(data.exploredVersion() > afterFirst);
 	}
 
 	@Test
