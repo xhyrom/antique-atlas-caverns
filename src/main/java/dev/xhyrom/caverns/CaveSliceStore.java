@@ -64,6 +64,10 @@ public final class CaveSliceStore {
 		STORE.flushAll();
 	}
 
+	public static boolean flushAllAndWait(long timeoutMs) {
+		return STORE.flushAllAndWait(timeoutMs);
+	}
+
 	public static void clear() {
 		STORE.clear();
 	}

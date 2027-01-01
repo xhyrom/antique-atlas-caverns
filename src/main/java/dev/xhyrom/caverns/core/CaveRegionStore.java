@@ -12,17 +12,22 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -46,14 +51,21 @@ public final class CaveRegionStore {
 	private static final int MAGIC = 0x43415631; // CAV1
 	private static final int VERSION = 1;
 	private static final int FLUSH_INTERVAL_TICKS = 600;
+	private static final int MAX_LOADED_REGIONS = 48;
+	private static final long READ_RETRY_COOLDOWN_NANOS = 100_000_000L;
 
 	private final Path baseDir;
 	private final Executor executor;
-	private final Map<RegionKey, RegionData> regions = new HashMap<>();
+	private final LinkedHashMap<RegionKey, RegionData> regions = new LinkedHashMap<>(16, 0.75F, true);
 	private final Set<RegionKey> loaded = new HashSet<>();
 	private final Set<RegionKey> loading = new HashSet<>();
-	private final Set<RegionKey> dirty = new HashSet<>();
+	private final Map<RegionKey, Long> dirtyVersions = new HashMap<>();
+	private final Map<RegionKey, Long> writtenVersions = new HashMap<>();
+	private final Set<RegionKey> writing = new HashSet<>();
+	private final Map<RegionKey, Long> failedReads = new HashMap<>();
 	private final ConcurrentLinkedQueue<CompletedLoad> completedLoads = new ConcurrentLinkedQueue<>();
+	private final ConcurrentLinkedQueue<CompletedWrite> completedWrites = new ConcurrentLinkedQueue<>();
+	private volatile boolean pendingCompletions;
 
 	private String worldKey = "unknown";
 	private long generation;
@@ -72,10 +84,16 @@ public final class CaveRegionStore {
 	}
 
 	private static final class RegionData {
-		final Map<Long, ChunkSliceProfile> chunks = new HashMap<>();
+		final ConcurrentHashMap<Long, ChunkSliceProfile> chunks = new ConcurrentHashMap<>();
 	}
 
-	private record CompletedLoad(long generation, RegionKey key, RegionData data) {
+	private record CompletedLoad(long generation, RegionKey key, RegionData data, boolean success) {
+	}
+
+	private record CompletedWrite(long generation, RegionKey key, long version, boolean success) {
+	}
+
+	private record ReadOutcome(RegionData data, boolean success) {
 	}
 
 	public void resetForWorld(String key) {
@@ -84,8 +102,13 @@ public final class CaveRegionStore {
 		regions.clear();
 		loaded.clear();
 		loading.clear();
-		dirty.clear();
+		dirtyVersions.clear();
+		writtenVersions.clear();
+		writing.clear();
+		failedReads.clear();
 		completedLoads.clear();
+		completedWrites.clear();
+		pendingCompletions = false;
 		ticks = 0;
 		worldKey = sanitize(key);
 	}
@@ -141,12 +164,15 @@ public final class CaveRegionStore {
 		RegionKey key = regionKey(dimension, pos);
 		scheduleLoad(key);
 		drainCompletedLoads();
-		regions.computeIfAbsent(key, ignored -> new RegionData()).chunks.put(pos.toLong(), profile);
-		dirty.add(key);
+		RegionData data = regions.computeIfAbsent(key, ignored -> new RegionData());
+		data.chunks.put(pos.toLong(), profile);
+		dirtyVersions.merge(key, 1L, Long::sum);
+		evictCleanRegions();
 	}
 
 	public void tickFlush() {
 		drainCompletedLoads();
+		drainCompletedWrites();
 		if (++ticks % FLUSH_INTERVAL_TICKS == 0) {
 			flushDirty();
 		}
@@ -154,7 +180,27 @@ public final class CaveRegionStore {
 
 	public void flushAll() {
 		drainCompletedLoads();
+		drainCompletedWrites();
 		flushDirty();
+	}
+
+	public boolean flushAllAndWait(long timeoutMs) {
+		drainCompletedLoads();
+		drainCompletedWrites();
+		flushDirty();
+		long deadline = System.nanoTime() + Math.max(0L, timeoutMs) * 1_000_000L;
+		while (true) {
+			drainCompletedWrites();
+			drainCompletedLoads();
+			if (!hasPendingWrites()) return true;
+			if (System.nanoTime() >= deadline) return false;
+			try {
+				Thread.sleep(1L);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return false;
+			}
+		}
 	}
 
 	public void clear() {
@@ -163,9 +209,26 @@ public final class CaveRegionStore {
 		regions.clear();
 		loaded.clear();
 		loading.clear();
-		dirty.clear();
+		dirtyVersions.clear();
+		writtenVersions.clear();
+		writing.clear();
+		failedReads.clear();
 		completedLoads.clear();
+		completedWrites.clear();
+		pendingCompletions = false;
 		ticks = 0;
+	}
+
+	int loadedRegionCount() {
+		return regions.size();
+	}
+
+	private boolean hasPendingWrites() {
+		if (!writing.isEmpty()) return true;
+		for (Map.Entry<RegionKey, Long> entry : dirtyVersions.entrySet()) {
+			if (entry.getValue() > writtenVersions.getOrDefault(entry.getKey(), 0L)) return true;
+		}
+		return false;
 	}
 
 	private RegionKey regionKey(RegistryKey<World> dimension, ChunkPos pos) {
@@ -174,13 +237,20 @@ public final class CaveRegionStore {
 	}
 
 	private void scheduleLoad(RegionKey key) {
-		if (loaded.contains(key) || !loading.add(key)) return;
+		if (loaded.contains(key) || loading.contains(key)) return;
+		Long failedUntil = failedReads.get(key);
+		if (failedUntil != null) {
+			if (System.nanoTime() < failedUntil) return;
+			failedReads.remove(key);
+		}
+		if (!loading.add(key)) return;
 		Path file = regionFile(key);
 		long gen = generation;
 		try {
 			executor.execute(() -> {
-				RegionData data = readRegion(file);
-				completedLoads.add(new CompletedLoad(gen, key, data));
+				ReadOutcome outcome = readRegion(file);
+				completedLoads.add(new CompletedLoad(gen, key, outcome.data(), outcome.success()));
+				pendingCompletions = true;
 			});
 		} catch (RejectedExecutionException e) {
 			loading.remove(key);
@@ -188,11 +258,17 @@ public final class CaveRegionStore {
 	}
 
 	private void drainCompletedLoads() {
+		if (!pendingCompletions) return;
 		CompletedLoad completed;
 		while ((completed = completedLoads.poll()) != null) {
-			RegionKey key = completed.key();
 			if (completed.generation() != generation) continue;
+			RegionKey key = completed.key();
 			loading.remove(key);
+			if (!completed.success()) {
+				failedReads.put(key, System.nanoTime() + READ_RETRY_COOLDOWN_NANOS);
+				continue;
+			}
+			failedReads.remove(key);
 			RegionData loadedData = completed.data();
 			if (loadedData != null) {
 				RegionData existing = regions.get(key);
@@ -203,23 +279,59 @@ public final class CaveRegionStore {
 				}
 			}
 			loaded.add(key);
+			evictCleanRegions();
+		}
+		pendingCompletions = !completedLoads.isEmpty() || !completedWrites.isEmpty();
+	}
+
+	private void drainCompletedWrites() {
+		CompletedWrite completed;
+		while ((completed = completedWrites.poll()) != null) {
+			if (completed.generation() != generation) continue;
+			writing.remove(completed.key());
+			if (completed.success()) {
+				writtenVersions.merge(completed.key(), completed.version(), Math::max);
+			}
 		}
 	}
 
 	private void flushDirty() {
-		if (dirty.isEmpty()) return;
-		ArrayList<RegionKey> keys = new ArrayList<>(dirty);
-		dirty.clear();
-		for (RegionKey key : keys) {
+		if (dirtyVersions.isEmpty()) return;
+		drainCompletedWrites();
+		for (Map.Entry<RegionKey, Long> entry : new ArrayList<>(dirtyVersions.entrySet())) {
+			RegionKey key = entry.getKey();
+			long version = entry.getValue();
+			if (writing.contains(key)) continue;
+			if (version <= writtenVersions.getOrDefault(key, 0L)) continue;
 			RegionData data = regions.get(key);
 			if (data == null || data.chunks.isEmpty()) continue;
-			Map<Long, ChunkSliceProfile> snapshot = new HashMap<>(data.chunks);
 			Path file = regionFile(key);
+			long gen = generation;
+			writing.add(key);
 			try {
-				executor.execute(() -> writeRegion(file, snapshot));
+				executor.execute(() -> {
+					boolean success = writeRegion(file, data.chunks);
+					completedWrites.add(new CompletedWrite(gen, key, version, success));
+					pendingCompletions = true;
+				});
 			} catch (RejectedExecutionException e) {
+				writing.remove(key);
 				LOGGER.debug("[Antique Atlas: Caverns] Skipped cave cache write for {}.", file);
 			}
+		}
+	}
+
+	private void evictCleanRegions() {
+		if (regions.size() <= MAX_LOADED_REGIONS) return;
+		Iterator<Map.Entry<RegionKey, RegionData>> iterator = regions.entrySet().iterator();
+		while (regions.size() > MAX_LOADED_REGIONS && iterator.hasNext()) {
+			RegionKey key = iterator.next().getKey();
+			if (writing.contains(key) || loading.contains(key)) continue;
+			long dirty = dirtyVersions.getOrDefault(key, 0L);
+			long written = writtenVersions.getOrDefault(key, 0L);
+			if (dirty > written) continue;
+			iterator.remove();
+			loaded.remove(key);
 		}
 	}
 
@@ -231,14 +343,14 @@ public final class CaveRegionStore {
 			.resolve("r." + key.x() + "." + key.z() + ".bin");
 	}
 
-	private static RegionData readRegion(Path file) {
-		if (!Files.isRegularFile(file)) return null;
+	private static ReadOutcome readRegion(Path file) {
+		if (!Files.isRegularFile(file)) return new ReadOutcome(null, true);
 		try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file))))) {
 			int magic = in.readInt();
 			int version = in.readInt();
 			if (magic != MAGIC || version != VERSION) {
 				LOGGER.warn("[Antique Atlas: Caverns] Ignoring cave cache {} with unsupported header.", file);
-				return null;
+				return new ReadOutcome(null, false);
 			}
 			int count = in.readInt();
 			RegionData data = new RegionData();
@@ -246,17 +358,17 @@ public final class CaveRegionStore {
 				long chunkPos = in.readLong();
 				data.chunks.put(chunkPos, CaveSliceCodec.read(in));
 			}
-			return data;
+			return new ReadOutcome(data, true);
 		} catch (Exception e) {
 			LOGGER.warn("[Antique Atlas: Caverns] Failed to read cave cache {}.", file, e);
-			return null;
+			return new ReadOutcome(null, false);
 		}
 	}
 
-	private static void writeRegion(Path file, Map<Long, ChunkSliceProfile> chunks) {
+	private static boolean writeRegion(Path file, Map<Long, ChunkSliceProfile> chunks) {
 		try {
 			Files.createDirectories(file.getParent());
-			try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(
+			try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FastGzipOutputStream(Files.newOutputStream(
 				file, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE
 			))))) {
 				out.writeInt(MAGIC);
@@ -267,8 +379,17 @@ public final class CaveRegionStore {
 					CaveSliceCodec.write(out, entry.getValue());
 				}
 			}
+			return true;
 		} catch (IOException e) {
 			LOGGER.warn("[Antique Atlas: Caverns] Failed to write cave cache {}.", file, e);
+			return false;
+		}
+	}
+
+	private static final class FastGzipOutputStream extends GZIPOutputStream {
+		FastGzipOutputStream(OutputStream out) throws IOException {
+			super(out, 8192);
+			def.setLevel(Deflater.BEST_SPEED);
 		}
 	}
 

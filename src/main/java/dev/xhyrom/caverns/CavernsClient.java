@@ -28,7 +28,7 @@ public final class CavernsClient implements ClientModInitializer {
 			CavernsHud.reset();
 		});
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
-			CaveSliceStore.flushAll();
+			CaveSliceStore.flushAllAndWait(1000L);
 			CaveSliceStore.clear();
 			CaveProfileScanner.reset();
 			CavernsAtlas.reset();
