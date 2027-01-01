@@ -13,6 +13,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 class CaveSliceCodecTest {
 	private static ChunkSliceProfile sampleProfile() {
@@ -145,4 +146,21 @@ class CaveSliceCodecTest {
 		assertNotNull(match);
 		assertEquals(ChunkSliceProfile.FLUID_WATER, match.span().fluid());
 	}
+	@Test
+	void emptyColumnsReuseSharedEmptyList() throws IOException {
+		@SuppressWarnings("unchecked")
+		List<ChunkSliceProfile.Span>[] columns = new List[256];
+		for (int i = 0; i < 256; i++) columns[i] = List.of();
+		ChunkSliceProfile profile = new ChunkSliceProfile(new String[0], new String[0], columns);
+		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+		CaveSliceCodec.write(new DataOutputStream(bytes), profile);
+
+		ChunkSliceProfile read = CaveSliceCodec.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+
+		for (int i = 0; i < 256; i++) {
+			assertEquals(List.of(), read.columns()[i]);
+			assertSame(List.of(), read.columns()[i]);
+		}
+	}
+
 }

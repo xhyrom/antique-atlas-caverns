@@ -48,6 +48,10 @@ public final class CaveSliceStore {
 		return STORE.isRegionReady(dimension, pos);
 	}
 
+	public static CaveRegionStore.ProfileState profileState(RegistryKey<World> dimension, ChunkPos pos) {
+		return STORE.profileState(dimension, pos);
+	}
+
 	public static void putProfile(RegistryKey<World> dimension, ChunkPos pos, ChunkSliceProfile profile) {
 		STORE.putProfile(dimension, pos, profile);
 	}

@@ -98,7 +98,17 @@ public final class CavernsAtlas {
 		return layer != null && isSupported(dimension);
 	}
 
+	public static int exploredVersion(RegistryKey<World> dimension) {
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		return data == null ? 0 : data.exploredVersion();
+	}
+
 	public static boolean isExplored(RegistryKey<World> dimension, ChunkPos pos) {
+		return isExplored(dimension, pos.toLong());
+	}
+
+	public static boolean isExplored(RegistryKey<World> dimension, long pos) {
 		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
 		if (atlasData == null) return false;
 		CaveAtlasData data = DATA.get(atlasData);

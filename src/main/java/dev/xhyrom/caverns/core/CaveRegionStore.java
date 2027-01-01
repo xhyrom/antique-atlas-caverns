@@ -36,6 +36,12 @@ import java.util.zip.GZIPOutputStream;
  * that belong to a previously joined world.
  */
 public final class CaveRegionStore {
+	public enum ProfileState {
+		READY_PROFILE,
+		READY_EMPTY,
+		REGION_LOADING
+	}
+
 	private static final Logger LOGGER = LogManager.getLogger("Antique Atlas: Caverns");
 	private static final int MAGIC = 0x43415631; // CAV1
 	private static final int VERSION = 1;
@@ -102,6 +108,18 @@ public final class CaveRegionStore {
 		}
 		RegionData data = regions.get(key);
 		return data == null ? null : data.chunks.get(pos.toLong());
+	}
+
+	public ProfileState profileState(RegistryKey<World> dimension, ChunkPos pos) {
+		drainCompletedLoads();
+		RegionKey key = regionKey(dimension, pos);
+		if (!loaded.contains(key)) {
+			scheduleLoad(key);
+			drainCompletedLoads();
+			if (!loaded.contains(key)) return ProfileState.REGION_LOADING;
+		}
+		RegionData data = regions.get(key);
+		return data != null && data.chunks.get(pos.toLong()) != null ? ProfileState.READY_PROFILE : ProfileState.READY_EMPTY;
 	}
 
 	/**

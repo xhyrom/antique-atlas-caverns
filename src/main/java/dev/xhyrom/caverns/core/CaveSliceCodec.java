@@ -34,6 +34,10 @@ public final class CaveSliceCodec {
 		List<ChunkSliceProfile.Span>[] columns = new List[256];
 		for (int columnIndex = 0; columnIndex < 256; columnIndex++) {
 			int count = in.readUnsignedShort();
+			if (count == 0) {
+				columns[columnIndex] = List.of();
+				continue;
+			}
 			List<ChunkSliceProfile.Span> spans = new ArrayList<>(count);
 			for (int i = 0; i < count; i++) {
 				spans.add(new ChunkSliceProfile.Span(
