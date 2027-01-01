@@ -60,6 +60,7 @@ public final class CavernsAtlas {
 	private static long pendingTargetSinceNanos;
 	private static long targetAdoptedNanos;
 	private static @Nullable RegistryKey<World> lastPlayerDimension;
+	private static volatile boolean hasAnyTrackedData;
 	private static final ConcurrentLinkedQueue<TerrainUpdate> PENDING_TERRAIN_UPDATES = new ConcurrentLinkedQueue<>();
 	private static @Nullable TileTexture cachedEmptyTile;
 	private static boolean emptyTileReady;
@@ -142,6 +143,7 @@ public final class CavernsAtlas {
 		CaveAtlasData created = new CaveAtlasData();
 		seedFromWorld(atlasData, created);
 		DATA.put(atlasData, created);
+		hasAnyTrackedData = true;
 		return created;
 	}
 
@@ -169,7 +171,7 @@ public final class CavernsAtlas {
 	}
 
 	public static void queueTerrainUpdate(WorldAtlasData atlasData, WorldSummary summary, Map<RegionPos, BitSet> chunks) {
-		if (!hasData(atlasData) || !isSupported(summary.dimension())) return;
+		if (!hasAnyTrackedData) return;
 		ArrayList<Long> positions = new ArrayList<>();
 		for (Map.Entry<RegionPos, BitSet> entry : chunks.entrySet()) {
 			RegionPos region = entry.getKey();
@@ -304,6 +306,36 @@ public final class CavernsAtlas {
 	private static void onDimensionChanged() {
 		clearSnapshotState();
 		CaveMapRenderer.retainPlayerY(Map.of());
+		for (CaveAtlasData data : DATA.values()) data.dropAllPlayerY();
+	}
+
+	public static int targetPlayerY(RegistryKey<World> dimension) {
+		SnapshotKey target = targetSnapshot;
+		return target != null && target.dimension().equals(dimension) ? target.y() : Integer.MIN_VALUE;
+	}
+
+	public static void onLayerTexturesEvicted(RegistryKey<World> dimension, String layerId) {
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		if (data != null) data.invalidateLayer(layerId);
+	}
+
+	public static void onLayerRegionEvicted(RegistryKey<World> dimension, String layerId, int regionX, int regionZ) {
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		if (data != null) data.invalidateLayerRegion(layerId, regionX, regionZ);
+	}
+
+	public static void onPlayerYRegionEvicted(RegistryKey<World> dimension, int y, int regionX, int regionZ) {
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		if (data != null) data.invalidatePlayerYRegion(y, regionX, regionZ);
+	}
+
+	public static void onPlayerYTexturesDropped(RegistryKey<World> dimension, int y) {
+		WorldAtlasData atlasData = WorldAtlasData.WORLDS.get(dimension);
+		CaveAtlasData data = atlasData == null ? null : DATA.get(atlasData);
+		if (data != null) data.dropPlayerY(y);
 	}
 
 	private static void cancelUnreadyTarget() {
@@ -448,7 +480,7 @@ public final class CavernsAtlas {
 			if (CaveMapRenderer.playerYTextureCount() >= MAX_PLAYER_Y_TEXTURES - 2) break;
 			data.ensurePlayerYArea(summary, neighbor.y(), center, neighborRadius, pos -> hasBakeableProfile(dimension, pos));
 			data.tickPlayerY(summary, neighbor.y(), BACKGROUND_NEIGHBOR_LIMIT);
-			if (!data.isLoadingPlayerY(neighbor.y())) {
+			if (!data.isLoadingPlayerY(neighbor.y()) && data.isPlayerYAreaBaked(neighbor.y(), center, BOOTSTRAP_RADIUS)) {
 				READY.add(neighbor);
 				trimCache(data, neighbor);
 				if (!READY.contains(neighbor)) break;
@@ -481,7 +513,7 @@ public final class CavernsAtlas {
 			TerrainUpdate update = PENDING_TERRAIN_UPDATES.poll();
 			if (update == null) break;
 			CaveAtlasData data = DATA.get(update.atlasData());
-			if (data == null) continue;
+			if (data == null || !isSupported(update.summary().dimension())) continue;
 			data.touchDimension(update.summary().dimension());
 			long[] positions = update.chunkPositions();
 			int take = Math.min(remaining, positions.length);
@@ -593,6 +625,7 @@ public final class CavernsAtlas {
 	public static void reset() {
 		CYCLE.reset();
 		DATA.clear();
+		hasAnyTrackedData = false;
 		CaveMapRenderer.reset();
 		clearSnapshotState();
 		lastPlayerDimension = null;

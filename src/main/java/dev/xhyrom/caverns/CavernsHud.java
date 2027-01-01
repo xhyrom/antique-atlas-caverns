@@ -89,8 +89,11 @@ public final class CavernsHud {
 	public static void requestHudSnapshot(RegistryKey<World> dimension, int radiusChunks) {
 		long now = System.nanoTime();
 		int radius = Math.max(1, Math.min(64, radiusChunks));
-		if (dimension.equals(demandDimension) && radius == demandRadiusChunks
-			&& now < demandUntilNanos && now - lastDemandRefreshNanos < DEMAND_REFRESH_NANOS) {
+		if (dimension.equals(demandDimension) && now < demandUntilNanos) {
+			if (now - lastDemandRefreshNanos < DEMAND_REFRESH_NANOS) return;
+			demandUntilNanos = now + DEMAND_TTL_NANOS;
+			lastDemandRefreshNanos = now;
+			if (radius > demandRadiusChunks) demandRadiusChunks = radius;
 			return;
 		}
 		demandDimension = dimension;
@@ -198,47 +201,59 @@ public final class CavernsHud {
 		int topY = world.getTopY();
 		int bottomY = world.getBottomY();
 		boolean hasSkyLight = world.getDimension().hasSkyLight() && !world.getDimension().hasCeiling();
-
-		if (hasSkyLight) {
-			for (int dx = -radius; dx <= radius; dx++) {
-				for (int dz = -radius; dz <= radius; dz++) {
-					MUTABLE_POS.set(feet.getX() + dx, startY, feet.getZ() + dz);
-					if (world.getLightLevel(LightType.SKY, MUTABLE_POS) >= 15) return CaveSample.NOT_ACTIVE;
-				}
-			}
-		}
-
+		int side = radius * 2 + 1;
+		WorldChunk[] chunks = new WorldChunk[side * side];
+		int[] xs = new int[side * side];
+		int[] zs = new int[side * side];
+		int index = 0;
 		for (int dx = -radius; dx <= radius; dx++) {
 			for (int dz = -radius; dz <= radius; dz++) {
 				int x = feet.getX() + dx;
 				int z = feet.getZ() + dz;
 				WorldChunk chunk = world.getChunkManager().getChunk(x >> 4, z >> 4, ChunkStatus.FULL, false);
 				if (chunk == null) return CaveSample.UNKNOWN;
-				int lx = x & 15;
-				int lz = z & 15;
-				if (hasSkyLight) {
-					if (!chunk.hasHeightmap(Heightmap.Type.WORLD_SURFACE)) return CaveSample.UNKNOWN;
-					int topBlockY = CaveRoofRules.heightmapTopBlock(chunk.sampleHeightmap(Heightmap.Type.WORLD_SURFACE, lx, lz));
-					if (topBlockY < startY) return CaveSample.NOT_ACTIVE;
-					int top = Math.min(topBlockY, topY - 1);
-					if (!columnRoofed(chunk, x, z, startY, top, bottomY)) return CaveSample.NOT_ACTIVE;
-				} else {
-					ChunkSection[] sections = chunk.getSectionArray();
-					int playerSection = Math.floorDiv(startY - bottomY, 16);
-					int count = 0;
-					int[] indices = SECTION_SCRATCH;
-					for (int i = Math.max(0, playerSection); i < sections.length; i++) {
-						ChunkSection section = sections[i];
-						if (section == null || section.isEmpty()) continue;
-						if (count == indices.length) indices = Arrays.copyOf(indices, indices.length * 2);
-						indices[count++] = i;
-					}
-					if (count == 0) return CaveSample.NOT_ACTIVE;
-					CaveRoofRules.Bounds bounds = CaveRoofRules.ceilingScanBounds(startY, bottomY, Arrays.copyOf(indices, count));
-					if (bounds == null) return CaveSample.NOT_ACTIVE;
-					int top = Math.min(bounds.topY(), topY - 1);
-					if (!columnRoofed(chunk, x, z, bounds.bottomY(), top, bottomY)) return CaveSample.NOT_ACTIVE;
+				if (hasSkyLight && !chunk.hasHeightmap(Heightmap.Type.WORLD_SURFACE)) return CaveSample.UNKNOWN;
+				chunks[index] = chunk;
+				xs[index] = x;
+				zs[index] = z;
+				index++;
+			}
+		}
+
+		if (hasSkyLight) {
+			for (int i = 0; i < index; i++) {
+				MUTABLE_POS.set(xs[i], startY, zs[i]);
+				if (world.getLightLevel(LightType.SKY, MUTABLE_POS) >= 15) return CaveSample.NOT_ACTIVE;
+			}
+		}
+
+		for (int i = 0; i < index; i++) {
+			WorldChunk chunk = chunks[i];
+			int x = xs[i];
+			int z = zs[i];
+			int lx = x & 15;
+			int lz = z & 15;
+			if (hasSkyLight) {
+				int topBlockY = CaveRoofRules.heightmapTopBlock(chunk.sampleHeightmap(Heightmap.Type.WORLD_SURFACE, lx, lz));
+				if (topBlockY < startY) return CaveSample.NOT_ACTIVE;
+				int top = Math.min(topBlockY, topY - 1);
+				if (!columnRoofed(chunk, x, z, startY, top, bottomY)) return CaveSample.NOT_ACTIVE;
+			} else {
+				ChunkSection[] sections = chunk.getSectionArray();
+				int playerSection = Math.floorDiv(startY - bottomY, 16);
+				int count = 0;
+				int[] indices = SECTION_SCRATCH;
+				for (int s = Math.max(0, playerSection); s < sections.length; s++) {
+					ChunkSection section = sections[s];
+					if (section == null || section.isEmpty()) continue;
+					if (count == indices.length) indices = Arrays.copyOf(indices, indices.length * 2);
+					indices[count++] = s;
 				}
+				if (count == 0) return CaveSample.NOT_ACTIVE;
+				CaveRoofRules.Bounds bounds = CaveRoofRules.ceilingScanBounds(startY, bottomY, Arrays.copyOf(indices, count));
+				if (bounds == null) return CaveSample.NOT_ACTIVE;
+				int top = Math.min(bounds.topY(), topY - 1);
+				if (!columnRoofed(chunk, x, z, bounds.bottomY(), top, bottomY)) return CaveSample.NOT_ACTIVE;
 			}
 		}
 		return CaveSample.ACTIVE;

@@ -6,6 +6,7 @@ import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.LongWorkQueue;
 import folk.sisby.surveyor.WorldSummary;
 import folk.sisby.surveyor.util.RegionPos;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.registry.RegistryKey;
 import net.minecraft.util.math.ChunkPos;
@@ -27,9 +28,14 @@ public final class CaveAtlasData {
 	private final Map<Key, LongWorkQueue> queues = new HashMap<>();
 	private final Map<Key, LongOpenHashSet> baked = new HashMap<>();
 	private final Map<Key, Viewport> viewports = new HashMap<>();
+	private final Map<Key, Viewport> lastEnsuredViewports = new HashMap<>();
+	private final Map<Key, Long> lastEnsureNanos = new HashMap<>();
+	private final Map<Key, Integer> ensureExploredVersions = new HashMap<>();
+	private final Map<Key, Integer> ensureProfileVersions = new HashMap<>();
 	private @Nullable RegistryKey<World> dimension;
 	private int lastBiomeTileCount = -1;
 	private int exploredVersion;
+	private int profileVersion;
 
 	private record Key(String layerId, int playerY) {
 	}
@@ -76,6 +82,10 @@ public final class CaveAtlasData {
 		return exploredVersion;
 	}
 
+	public int profileVersion() {
+		return profileVersion;
+	}
+
 	public void addExplored(Collection<ChunkPos> chunks) {
 		boolean added = false;
 		Key[] keys = ensuredKeys.isEmpty() ? null : ensuredKeys.toArray(Key[]::new);
@@ -114,6 +124,7 @@ public final class CaveAtlasData {
 	}
 
 	public void onProfileChanged(ChunkPos pos) {
+		profileVersion++;
 		Key[] keys = ensuredKeys.isEmpty() ? null : ensuredKeys.toArray(Key[]::new);
 		if (keys == null) return;
 		for (Key key : keys) {
@@ -144,8 +155,9 @@ public final class CaveAtlasData {
 		if (summary != null) touchDimension(summary.dimension());
 		Key key = layerKey(layer.id());
 		ensuredKeys.add(key);
-		viewports.put(key, new Viewport(center.x, center.z, Math.max(0, radius)));
-		enqueueArea(key, center, radius, bakeable);
+		Viewport viewport = new Viewport(center.x, center.z, Math.max(0, radius));
+		viewports.put(key, viewport);
+		if (shouldEnumerate(key, viewport)) enqueueArea(key, center, radius, bakeable);
 	}
 
 	public void ensurePlayerY(@Nullable WorldSummary summary, int y) {
@@ -169,8 +181,26 @@ public final class CaveAtlasData {
 		if (summary != null) touchDimension(summary.dimension());
 		Key key = playerYKeyFor(y);
 		ensuredKeys.add(key);
-		viewports.put(key, new Viewport(center.x, center.z, Math.max(0, radius)));
-		enqueueArea(key, center, radius, bakeable);
+		Viewport viewport = new Viewport(center.x, center.z, Math.max(0, radius));
+		viewports.put(key, viewport);
+		if (shouldEnumerate(key, viewport)) enqueueArea(key, center, radius, bakeable);
+	}
+
+	private boolean shouldEnumerate(Key key, Viewport viewport) {
+		long now = System.nanoTime();
+		Viewport previous = lastEnsuredViewports.get(key);
+		Long lastNanos = lastEnsureNanos.get(key);
+		Integer lastExplored = ensureExploredVersions.get(key);
+		Integer lastProfile = ensureProfileVersions.get(key);
+		boolean changed = previous == null || !previous.equals(viewport)
+			|| lastExplored == null || lastExplored != exploredVersion
+			|| lastProfile == null || lastProfile != profileVersion;
+		if (!changed && lastNanos != null && now - lastNanos < 250_000_000L) return false;
+		lastEnsuredViewports.put(key, viewport);
+		lastEnsureNanos.put(key, now);
+		ensureExploredVersions.put(key, exploredVersion);
+		ensureProfileVersions.put(key, profileVersion);
+		return true;
 	}
 
 	public void setPlayerYViewport(int y, ChunkPos center, int radius) {
@@ -250,6 +280,38 @@ public final class CaveAtlasData {
 		queues.keySet().removeIf(key -> key.layerId().equals(layerId));
 		baked.keySet().removeIf(key -> key.layerId().equals(layerId));
 		viewports.keySet().removeIf(key -> key.layerId().equals(layerId));
+		lastEnsuredViewports.keySet().removeIf(key -> key.layerId().equals(layerId));
+	}
+
+	public void invalidateLayerRegion(String layerId, int regionX, int regionZ) {
+		for (Map.Entry<Key, LongOpenHashSet> entry : baked.entrySet()) {
+			if (!entry.getKey().layerId().equals(layerId)) continue;
+			removeRegionBaked(entry.getValue(), regionX, regionZ);
+		}
+	}
+
+	public void invalidatePlayerYRegion(int y, int regionX, int regionZ) {
+		LongOpenHashSet set = baked.get(playerYKeyFor(y));
+		if (set != null) removeRegionBaked(set, regionX, regionZ);
+	}
+
+	private static void removeRegionBaked(LongOpenHashSet set, int regionX, int regionZ) {
+		LongIterator iterator = set.iterator();
+		while (iterator.hasNext()) {
+			long packed = iterator.nextLong();
+			if ((ChunkPos.getPackedX(packed) >> 5) == regionX && (ChunkPos.getPackedZ(packed) >> 5) == regionZ) {
+				iterator.remove();
+			}
+		}
+	}
+
+	public void dropAllPlayerY() {
+		String playerYId = CaveLayers.PLAYER_Y.id();
+		ensuredKeys.removeIf(key -> key.layerId().equals(playerYId));
+		queues.keySet().removeIf(key -> key.layerId().equals(playerYId));
+		baked.keySet().removeIf(key -> key.layerId().equals(playerYId));
+		viewports.keySet().removeIf(key -> key.layerId().equals(playerYId));
+		lastEnsuredViewports.keySet().removeIf(key -> key.layerId().equals(playerYId));
 	}
 
 	public void dropPlayerY(int y) {
@@ -258,6 +320,10 @@ public final class CaveAtlasData {
 		queues.remove(key);
 		baked.remove(key);
 		viewports.remove(key);
+		lastEnsuredViewports.remove(key);
+		lastEnsureNanos.remove(key);
+		ensureExploredVersions.remove(key);
+		ensureProfileVersions.remove(key);
 	}
 
 	private void requeueAround(Key key, ChunkPos center, boolean includeCenter) {

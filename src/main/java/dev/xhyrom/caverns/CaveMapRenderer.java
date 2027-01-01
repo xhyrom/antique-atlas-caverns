@@ -665,24 +665,16 @@ public final class CaveMapRenderer {
 				return destroyOldestRegion(key, bucket);
 			}
 		}
-		boolean requestingPlayerY = requesting.layerId().equals(CaveLayers.PLAYER_Y.id());
-		if (!requestingPlayerY) {
-			Bucket bucket = BUCKETS.get(requesting);
-			if (bucket != null && !bucket.regions.isEmpty()) {
-				for (RegionPos region : new ArrayList<>(bucket.regions.keySet())) {
-					if (region.equals(requestedRegion)) continue;
-					if (!regionVisible(region)) return destroyRegion(requesting, bucket, region);
-				}
-				for (RegionPos region : new ArrayList<>(bucket.regions.keySet())) {
-					if (!region.equals(requestedRegion)) return destroyRegion(requesting, bucket, region);
-				}
-			}
-		}
 		for (Map.Entry<BucketKey, Bucket> entry : new ArrayList<>(BUCKETS.entrySet())) {
 			BucketKey key = entry.getKey();
-			if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) continue;
+			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id())) continue;
 			Bucket bucket = entry.getValue();
-			if (!bucket.regions.isEmpty()) return destroyOldestRegion(key, bucket);
+			if (bucket.regions.isEmpty()) continue;
+			int displayed = CavernsAtlas.displayedPlayerY(key.dimension());
+			int previous = CavernsAtlas.previousPlayerY(key.dimension());
+			int target = CavernsAtlas.targetPlayerY(key.dimension());
+			if (key.playerY() == displayed || key.playerY() == previous || key.playerY() == target) continue;
+			return destroyOldestRegion(key, bucket);
 		}
 		return false;
 	}
@@ -699,6 +691,11 @@ public final class CaveMapRenderer {
 		if (removed == null) return false;
 		MinecraftClient.getInstance().getTextureManager().destroyTexture(removed.id);
 		totalTextures--;
+		if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) {
+			CavernsAtlas.onPlayerYRegionEvicted(key.dimension(), key.playerY(), region.x(), region.z());
+		} else {
+			CavernsAtlas.onLayerRegionEvicted(key.dimension(), key.layerId(), region.x(), region.z());
+		}
 		if (bucket.regions.isEmpty()) BUCKETS.remove(key);
 		return true;
 	}
@@ -710,6 +707,11 @@ public final class CaveMapRenderer {
 		}
 		bucket.regions.clear();
 		BUCKETS.remove(key);
+		if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) {
+			CavernsAtlas.onPlayerYTexturesDropped(key.dimension(), key.playerY());
+		} else {
+			CavernsAtlas.onLayerTexturesEvicted(key.dimension(), key.layerId());
+		}
 	}
 
 	public static void reset() {
@@ -728,6 +730,9 @@ public final class CaveMapRenderer {
 		RegionTexture existing = bucket.regions.get(regionPos);
 		if (existing != null) return existing;
 		reserveSlot(key, regionPos);
+		bucket = BUCKETS.computeIfAbsent(key, ignored -> new Bucket());
+		existing = bucket.regions.get(regionPos);
+		if (existing != null) return existing;
 		NativeImageBackedTexture texture = new NativeImageBackedTexture(REGION_PIXELS, REGION_PIXELS, true);
 		Identifier id = MinecraftClient.getInstance().getTextureManager().registerDynamicTexture(TEXTURE_PREFIX, texture);
 		texture.setFilter(false, false);

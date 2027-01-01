@@ -46,6 +46,7 @@ public final class CaveProfileScanner {
 	private static final LongOpenHashSet PENDING = new LongOpenHashSet();
 	private static final LongOpenHashSet FORCED = new LongOpenHashSet();
 	private static final LongOpenHashSet KNOWN = new LongOpenHashSet();
+	private static final LongOpenHashSet MISSING_CHUNKS = new LongOpenHashSet();
 	private static final LongOpenHashSet WAITING_POS = new LongOpenHashSet();
 	private static final LongOpenHashSet WAITING_FORCED = new LongOpenHashSet();
 	private static final Map<Long, LongOpenHashSet> WAITING_BY_REGION = new HashMap<>();
@@ -149,6 +150,7 @@ public final class CaveProfileScanner {
 		PENDING.clear();
 		FORCED.clear();
 		KNOWN.clear();
+		MISSING_CHUNKS.clear();
 		WAITING_POS.clear();
 		WAITING_FORCED.clear();
 		WAITING_BY_REGION.clear();
@@ -217,12 +219,13 @@ public final class CaveProfileScanner {
 		}
 
 		long budgetStart = System.nanoTime();
-		int scanned = 0;
-		while (scanned < MAX_SCANS_PER_TICK) {
+		int attempts = 0;
+		while (attempts < MAX_SCANS_PER_TICK) {
 			long packed = poll();
 			if (packed == Long.MIN_VALUE) break;
-			if (processChunk(dimension, world, packed)) scanned++;
-			if (scanned > 0 && System.nanoTime() - budgetStart >= SCAN_BUDGET_NANOS) break;
+			processChunk(dimension, world, packed);
+			attempts++;
+			if (attempts > 0 && System.nanoTime() - budgetStart >= SCAN_BUDGET_NANOS) break;
 		}
 
 		CaveSliceStore.tickFlush();
@@ -234,13 +237,11 @@ public final class CaveProfileScanner {
 		int maxX = viewport.centerX() + viewport.radius();
 		int minZ = viewport.centerZ() - viewport.radius();
 		int maxZ = viewport.centerZ() + viewport.radius();
-		int checks = 0;
 		for (int x = minX; x <= maxX; x++) {
 			for (int z = minZ; z <= maxZ; z++) {
-				if (++checks > MAX_DEMAND_CHUNKS_PER_REBUILD) return;
 				long packed = ChunkPos.toLong(x, z);
 				if (!CavernsAtlas.isExplored(dimension, packed)) continue;
-				if (KNOWN.contains(packed) || PENDING.contains(packed) || WAITING_POS.contains(packed)) continue;
+				if (KNOWN.contains(packed) || MISSING_CHUNKS.contains(packed) || PENDING.contains(packed) || WAITING_POS.contains(packed)) continue;
 				CaveRegionStore.ProfileState state = CaveSliceStore.profileState(dimension, new ChunkPos(packed));
 				if (state == CaveRegionStore.ProfileState.READY_PROFILE) {
 					KNOWN.add(packed);
@@ -265,13 +266,16 @@ public final class CaveProfileScanner {
 			FORCED.remove(packed);
 			return false;
 		}
-		if (state == CaveRegionStore.ProfileState.REGION_LOADING) {
+		if (state == CaveRegionStore.ProfileState.REGION_LOADING && !CaveSliceStore.isRegionLoadFailed(dimension, pos)) {
 			addWaiting(packed, FORCED.remove(packed));
 			return false;
 		}
 		WorldChunk chunk = world.getChunkManager().getChunk(pos.x, pos.z, ChunkStatus.FULL, false);
-		boolean forced = FORCED.remove(packed);
-		if (chunk == null) return false;
+		FORCED.remove(packed);
+		if (chunk == null) {
+			MISSING_CHUNKS.add(packed);
+			return false;
+		}
 		ChunkSliceProfile profile = scanChunk(world, chunk);
 		CaveSliceStore.putProfile(dimension, pos, profile);
 		KNOWN.add(packed);
@@ -300,7 +304,7 @@ public final class CaveProfileScanner {
 			}
 			long sample = positions.iterator().nextLong();
 			ChunkPos samplePos = new ChunkPos(sample);
-			if (!CaveSliceStore.isRegionReady(dimension, samplePos)) continue;
+			if (!CaveSliceStore.isRegionReady(dimension, samplePos) && !CaveSliceStore.isRegionLoadFailed(dimension, samplePos)) continue;
 			iterator.remove();
 			for (long packed : positions.toLongArray()) {
 				WAITING_POS.remove(packed);

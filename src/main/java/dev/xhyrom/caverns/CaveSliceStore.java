@@ -52,6 +52,10 @@ public final class CaveSliceStore {
 		return STORE.profileState(dimension, pos);
 	}
 
+	public static boolean isRegionLoadFailed(RegistryKey<World> dimension, ChunkPos pos) {
+		return STORE.isRegionLoadFailed(dimension, pos);
+	}
+
 	public static void putProfile(RegistryKey<World> dimension, ChunkPos pos, ChunkSliceProfile profile) {
 		STORE.putProfile(dimension, pos, profile);
 	}

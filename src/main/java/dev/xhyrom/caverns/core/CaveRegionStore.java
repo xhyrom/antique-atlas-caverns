@@ -63,6 +63,8 @@ public final class CaveRegionStore {
 	private final Map<RegionKey, Long> writtenVersions = new HashMap<>();
 	private final Set<RegionKey> writing = new HashSet<>();
 	private final Map<RegionKey, Long> failedReads = new HashMap<>();
+	private final Map<RegionKey, Integer> failedReadCounts = new HashMap<>();
+	private final Set<RegionKey> loggedReadFailures = new HashSet<>();
 	private final ConcurrentLinkedQueue<CompletedLoad> completedLoads = new ConcurrentLinkedQueue<>();
 	private final ConcurrentLinkedQueue<CompletedWrite> completedWrites = new ConcurrentLinkedQueue<>();
 	private volatile boolean pendingCompletions;
@@ -106,6 +108,8 @@ public final class CaveRegionStore {
 		writtenVersions.clear();
 		writing.clear();
 		failedReads.clear();
+		failedReadCounts.clear();
+		loggedReadFailures.clear();
 		completedLoads.clear();
 		completedWrites.clear();
 		pendingCompletions = false;
@@ -136,6 +140,8 @@ public final class CaveRegionStore {
 	public ProfileState profileState(RegistryKey<World> dimension, ChunkPos pos) {
 		drainCompletedLoads();
 		RegionKey key = regionKey(dimension, pos);
+		RegionData existing = regions.get(key);
+		if (existing != null && existing.chunks.get(pos.toLong()) != null) return ProfileState.READY_PROFILE;
 		if (!loaded.contains(key)) {
 			scheduleLoad(key);
 			drainCompletedLoads();
@@ -143,6 +149,12 @@ public final class CaveRegionStore {
 		}
 		RegionData data = regions.get(key);
 		return data != null && data.chunks.get(pos.toLong()) != null ? ProfileState.READY_PROFILE : ProfileState.READY_EMPTY;
+	}
+
+	public boolean isRegionLoadFailed(RegistryKey<World> dimension, ChunkPos pos) {
+		RegionKey key = regionKey(dimension, pos);
+		Long failedUntil = failedReads.get(key);
+		return failedUntil != null && System.nanoTime() < failedUntil;
 	}
 
 	/**
@@ -213,6 +225,8 @@ public final class CaveRegionStore {
 		writtenVersions.clear();
 		writing.clear();
 		failedReads.clear();
+		failedReadCounts.clear();
+		loggedReadFailures.clear();
 		completedLoads.clear();
 		completedWrites.clear();
 		pendingCompletions = false;
@@ -259,16 +273,24 @@ public final class CaveRegionStore {
 
 	private void drainCompletedLoads() {
 		if (!pendingCompletions) return;
+		pendingCompletions = false;
 		CompletedLoad completed;
 		while ((completed = completedLoads.poll()) != null) {
 			if (completed.generation() != generation) continue;
 			RegionKey key = completed.key();
 			loading.remove(key);
 			if (!completed.success()) {
-				failedReads.put(key, System.nanoTime() + READ_RETRY_COOLDOWN_NANOS);
+				int failures = failedReadCounts.merge(key, 1, Integer::sum);
+				long cooldown = READ_RETRY_COOLDOWN_NANOS << Math.min(5, failures - 1);
+				failedReads.put(key, System.nanoTime() + cooldown);
+				if (loggedReadFailures.add(key)) {
+					LOGGER.warn("[Antique Atlas: Caverns] Could not read cave cache for {}; will retry and rescan if needed.", key);
+				}
 				continue;
 			}
 			failedReads.remove(key);
+			failedReadCounts.remove(key);
+			loggedReadFailures.remove(key);
 			RegionData loadedData = completed.data();
 			if (loadedData != null) {
 				RegionData existing = regions.get(key);
@@ -281,7 +303,7 @@ public final class CaveRegionStore {
 			loaded.add(key);
 			evictCleanRegions();
 		}
-		pendingCompletions = !completedLoads.isEmpty() || !completedWrites.isEmpty();
+		if (!completedLoads.isEmpty() || !completedWrites.isEmpty()) pendingCompletions = true;
 	}
 
 	private void drainCompletedWrites() {
@@ -310,7 +332,8 @@ public final class CaveRegionStore {
 			writing.add(key);
 			try {
 				executor.execute(() -> {
-					boolean success = writeRegion(file, data.chunks);
+					Map<Long, ChunkSliceProfile> snapshot = new HashMap<>(data.chunks);
+					boolean success = writeRegion(file, snapshot);
 					completedWrites.add(new CompletedWrite(gen, key, version, success));
 					pendingCompletions = true;
 				});
@@ -349,7 +372,6 @@ public final class CaveRegionStore {
 			int magic = in.readInt();
 			int version = in.readInt();
 			if (magic != MAGIC || version != VERSION) {
-				LOGGER.warn("[Antique Atlas: Caverns] Ignoring cave cache {} with unsupported header.", file);
 				return new ReadOutcome(null, false);
 			}
 			int count = in.readInt();
@@ -360,7 +382,6 @@ public final class CaveRegionStore {
 			}
 			return new ReadOutcome(data, true);
 		} catch (Exception e) {
-			LOGGER.warn("[Antique Atlas: Caverns] Failed to read cave cache {}.", file, e);
 			return new ReadOutcome(null, false);
 		}
 	}
