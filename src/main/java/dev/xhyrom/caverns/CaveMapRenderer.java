@@ -4,7 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import dev.xhyrom.caverns.core.CaveLayer;
 import dev.xhyrom.caverns.core.CaveLayers;
 import dev.xhyrom.caverns.core.ChunkSliceProfile;
-import dev.xhyrom.caverns.core.DirtyRect;
+import dev.xhyrom.caverns.core.RegionDirtyTiles;
 import folk.sisby.antique_atlas.gui.AtlasRenderer;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
 import folk.sisby.antique_atlas.util.DrawBatcher;
@@ -50,16 +50,34 @@ public final class CaveMapRenderer {
 	private static final int INK_RED = 51;
 	private static final int INK_ALPHA = 0xFF000000;
 
-	private static final Map<TextureKey, RegionTexture> TEXTURES = new HashMap<>();
-	private static final Map<TextureKey, DirtyRect> DIRTY = new LinkedHashMap<>();
+	private static final int MAX_REGION_TEXTURES = 32;
+	private static final int MAX_PLAYER_Y_TEXTURES = 24;
+	private static final Map<BucketKey, Bucket> BUCKETS = new LinkedHashMap<>();
+	private static int totalTextures;
+	private static double lastViewMinX = Double.NEGATIVE_INFINITY;
+	private static double lastViewMinZ = Double.NEGATIVE_INFINITY;
+	private static double lastViewMaxX = Double.POSITIVE_INFINITY;
+	private static double lastViewMaxZ = Double.POSITIVE_INFINITY;
 
 	private CaveMapRenderer() {
 	}
 
-	private record TextureKey(RegistryKey<World> dimension, String layerId, RegionPos region, int playerY) {
+	private record BucketKey(RegistryKey<World> dimension, String layerId, int playerY) {
 	}
 
-	private record RegionTexture(Identifier id, NativeImageBackedTexture texture) {
+	private static final class RegionTexture {
+		final Identifier id;
+		final NativeImageBackedTexture texture;
+		final RegionDirtyTiles dirty = new RegionDirtyTiles();
+
+		RegionTexture(Identifier id, NativeImageBackedTexture texture) {
+			this.id = id;
+			this.texture = texture;
+		}
+	}
+
+	private static final class Bucket {
+		final LinkedHashMap<RegionPos, RegionTexture> regions = new LinkedHashMap<>(16, 0.75F, true);
 	}
 
 	private record Cell(boolean unknown, boolean open, String blockId, String biomeId, byte fluid, int floorY, int distance) {
@@ -91,9 +109,9 @@ public final class CaveMapRenderer {
 		}
 
 		RegionPos regionPos = RegionPos.of(pos);
-		TextureKey key = new TextureKey(dimension, layer.id(), regionPos, yTag);
-		RegionTexture region = regionTexture(key);
-		NativeImageBackedTexture texture = region.texture();
+		BucketKey key = new BucketKey(dimension, layer.id(), yTag);
+		RegionTexture region = regionTexture(key, regionPos);
+		NativeImageBackedTexture texture = region.texture;
 		if (texture.getImage() == null) return false;
 
 		int baseX = (pos.x - regionPos.chunkX()) * 16;
@@ -107,7 +125,7 @@ public final class CaveMapRenderer {
 			}
 		}
 
-		DIRTY.computeIfAbsent(key, ignored -> new DirtyRect()).mark(baseX, baseZ, 16, 16);
+		region.dirty.mark(baseX, baseZ);
 		return true;
 	}
 
@@ -338,18 +356,20 @@ public final class CaveMapRenderer {
 	}
 
 	public static void uploadDirty() {
-		if (DIRTY.isEmpty()) return;
-		for (Map.Entry<TextureKey, DirtyRect> entry : DIRTY.entrySet()) {
-			RegionTexture region = TEXTURES.get(entry.getKey());
-			DirtyRect rect = entry.getValue();
-			if (region == null || rect.isEmpty()) continue;
-			NativeImage image = region.texture().getImage();
-			if (image == null) continue;
-			region.texture().bindTexture();
-			// Upload only the changed sub-rectangle: (level, offsetX, offsetY, sourceSkipX, sourceSkipY, width, height, blur, clamp, mipmap, close)
-			image.upload(0, rect.minX(), rect.minY(), rect.minX(), rect.minY(), rect.width(), rect.height(), false, false, false, false);
+		for (Bucket bucket : BUCKETS.values()) {
+			for (RegionTexture region : bucket.regions.values()) {
+				if (region.dirty.isEmpty()) continue;
+				NativeImage image = region.texture.getImage();
+				if (image == null) {
+					region.dirty.drain();
+					continue;
+				}
+				region.texture.bindTexture();
+				for (RegionDirtyTiles.DirtyRun run : region.dirty.drain()) {
+					image.upload(0, run.x(), run.y(), run.x(), run.y(), run.width(), run.height(), false, false, false, false);
+				}
+			}
 		}
-		DIRTY.clear();
 	}
 
 	public static void draw(AtlasScreen screen, DrawContext context) {
@@ -362,28 +382,34 @@ public final class CaveMapRenderer {
 			return;
 		}
 
+		double minWorldX = screen.screenXToWorldX(screen.getGuiX() + AtlasRenderer.MAP_BORDER_WIDTH);
+		double maxWorldX = screen.screenXToWorldX(screen.getGuiX() + AtlasRenderer.MAP_BORDER_WIDTH + screen.mapWidth());
+		double minWorldZ = screen.screenYToWorldZ(screen.getGuiY() + AtlasRenderer.MAP_BORDER_HEIGHT);
+		double maxWorldZ = screen.screenYToWorldZ(screen.getGuiY() + AtlasRenderer.MAP_BORDER_HEIGHT + screen.mapHeight());
+		setViewportBounds(dimension, minWorldX, minWorldZ, maxWorldX, maxWorldZ);
+		evictOtherNonPlayerLayers(dimension, layer.id());
+		trimNonPlayerToViewport(dimension, layer.id());
+
+		Bucket bucket = BUCKETS.get(new BucketKey(dimension, layer.id(), Integer.MIN_VALUE));
+		if (bucket == null) return;
 		double pixelsPerBlock = screen.getPixelsPerBlock();
 		double regionSize = REGION_PIXELS * pixelsPerBlock;
 		RenderSystem.enableBlend();
 		RenderSystem.defaultBlendFunc();
 		try {
-			for (Map.Entry<TextureKey, RegionTexture> entry : TEXTURES.entrySet()) {
-				TextureKey key = entry.getKey();
-				if (!key.dimension().equals(dimension) || !key.layerId().equals(layer.id())) continue;
+			for (Map.Entry<RegionPos, RegionTexture> entry : bucket.regions.entrySet()) {
+				RegionPos region = entry.getKey();
 				RegionTexture regionTexture = entry.getValue();
-
-				RegionPos region = key.region();
 				double left = screen.worldXToScreenX(region.blockX()) - screen.getGuiX();
 				double top = screen.worldZToScreenY(region.blockZ()) - screen.getGuiY();
 				if (left > screen.mapWidth() + 8 || top > screen.mapHeight() + 8 || left + regionSize < -8 || top + regionSize < -8) {
 					continue;
 				}
-
 				MatrixStack matrices = context.getMatrices();
 				matrices.push();
 				matrices.translate(left, top, 0.0);
 				matrices.scale((float) pixelsPerBlock, (float) pixelsPerBlock, 1.0F);
-				context.drawTexture(regionTexture.id(), 0, 0, REGION_PIXELS, REGION_PIXELS, 0.0F, 0.0F, REGION_PIXELS, REGION_PIXELS, REGION_PIXELS, REGION_PIXELS);
+				context.drawTexture(regionTexture.id, 0, 0, REGION_PIXELS, REGION_PIXELS, 0.0F, 0.0F, REGION_PIXELS, REGION_PIXELS, REGION_PIXELS, REGION_PIXELS);
 				matrices.pop();
 			}
 		} finally {
@@ -394,6 +420,7 @@ public final class CaveMapRenderer {
 	private static void drawPlayerY(AtlasScreen screen, DrawContext context, RegistryKey<World> dimension, String layerId) {
 		int shownY = CavernsAtlas.displayedPlayerY(dimension);
 		if (shownY == Integer.MIN_VALUE) return;
+		evictOtherNonPlayerLayers(dimension, CaveLayers.PLAYER_Y.id());
 
 		double pixelsPerBlock = screen.getPixelsPerBlock();
 		double regionSize = REGION_PIXELS * pixelsPerBlock;
@@ -417,34 +444,27 @@ public final class CaveMapRenderer {
 	private static void drawPlayerYSnapshot(AtlasScreen screen, DrawContext context, RegistryKey<World> dimension, String layerId,
 											int y, float alpha, double pixelsPerBlock, double regionSize) {
 		if (alpha <= 0.001F) return;
+		Bucket bucket = BUCKETS.get(new BucketKey(dimension, layerId, y));
+		if (bucket == null) return;
 		int alphaInt = Math.max(0, Math.min(255, Math.round(alpha * 255.0F)));
 		int argb = (alphaInt << 24) | 0x00FFFFFF;
-		for (Map.Entry<TextureKey, RegionTexture> entry : TEXTURES.entrySet()) {
-			TextureKey key = entry.getKey();
-			if (!key.dimension().equals(dimension) || !key.layerId().equals(layerId) || key.playerY() != y) continue;
-
-			RegionPos region = key.region();
+		for (Map.Entry<RegionPos, RegionTexture> entry : bucket.regions.entrySet()) {
+			RegionPos region = entry.getKey();
 			double left = screen.worldXToScreenX(region.blockX()) - screen.getGuiX();
 			double top = screen.worldZToScreenY(region.blockZ()) - screen.getGuiY();
 			if (left > screen.mapWidth() + 8 || top > screen.mapHeight() + 8 || left + regionSize < -8 || top + regionSize < -8) {
 				continue;
 			}
-
 			MatrixStack matrices = context.getMatrices();
 			matrices.push();
 			matrices.translate(left, top, 0.0);
 			matrices.scale((float) pixelsPerBlock, (float) pixelsPerBlock, 1.0F);
-			DrawBatcher.drawSingle(matrices, null, entry.getValue().id(), REGION_PIXELS, REGION_PIXELS, AtlasRenderer.MAX_LIGHT,
+			DrawBatcher.drawSingle(matrices, null, entry.getValue().id, REGION_PIXELS, REGION_PIXELS, AtlasRenderer.MAX_LIGHT,
 				0, 0, 0.0F, REGION_PIXELS, REGION_PIXELS, 0, 0, REGION_PIXELS, REGION_PIXELS, argb, true);
 			matrices.pop();
 		}
 	}
 
-	/**
-	 * Draws the active player-Y snapshot in world base pixels (1 px per block,
-	 * +Z down) so a HUD can draw it under its own map transform. The caller is
-	 * responsible for blending state and clipping.
-	 */
 	public static void drawPlayerYWorld(DrawContext context, RegistryKey<World> dimension) {
 		drawPlayerYWorld(context, dimension, Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY);
 	}
@@ -453,98 +473,204 @@ public final class CaveMapRenderer {
 										double minX, double minZ, double maxX, double maxZ) {
 		int shownY = CavernsAtlas.displayedPlayerY(dimension);
 		if (shownY == Integer.MIN_VALUE) return;
+		setViewportBounds(dimension, minX, minZ, maxX, maxZ);
+		evictOtherNonPlayerLayers(dimension, CaveLayers.PLAYER_Y.id());
 
 		float progress = CavernsAtlas.playerYTransitionProgress();
 		int previousY = CavernsAtlas.previousPlayerY(dimension);
 		String layerId = CaveLayers.PLAYER_Y.id();
-		RenderSystem.enableBlend();
-		RenderSystem.defaultBlendFunc();
-		try {
+		try (GuiRegionBatcher batcher = new GuiRegionBatcher(context.getMatrices())) {
 			if (previousY != Integer.MIN_VALUE && progress < 1.0F) {
-				drawPlayerYSnapshotWorld(context, dimension, layerId, previousY, 1.0F - progress, minX, minZ, maxX, maxZ);
-				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, progress, minX, minZ, maxX, maxZ);
+				drawPlayerYSnapshotWorld(batcher, dimension, layerId, previousY, 1.0F - progress, minX, minZ, maxX, maxZ);
+				drawPlayerYSnapshotWorld(batcher, dimension, layerId, shownY, progress, minX, minZ, maxX, maxZ);
 			} else {
-				drawPlayerYSnapshotWorld(context, dimension, layerId, shownY, 1.0F, minX, minZ, maxX, maxZ);
+				drawPlayerYSnapshotWorld(batcher, dimension, layerId, shownY, 1.0F, minX, minZ, maxX, maxZ);
 			}
-		} finally {
-			RenderSystem.disableBlend();
 		}
 	}
 
-	private static void drawPlayerYSnapshotWorld(DrawContext context, RegistryKey<World> dimension, String layerId, int y, float alpha,
+	private static void drawPlayerYSnapshotWorld(GuiRegionBatcher batcher, RegistryKey<World> dimension, String layerId, int y, float alpha,
 												 double minX, double minZ, double maxX, double maxZ) {
 		if (alpha <= 0.001F) return;
+		Bucket bucket = BUCKETS.get(new BucketKey(dimension, layerId, y));
+		if (bucket == null) return;
 		int alphaInt = Math.max(0, Math.min(255, Math.round(alpha * 255.0F)));
 		int argb = (alphaInt << 24) | 0x00FFFFFF;
-		MatrixStack matrices = context.getMatrices();
-		for (Map.Entry<TextureKey, RegionTexture> entry : TEXTURES.entrySet()) {
-			TextureKey key = entry.getKey();
-			if (!key.dimension().equals(dimension) || !key.layerId().equals(layerId) || key.playerY() != y) continue;
-
-			RegionPos region = key.region();
+		for (Map.Entry<RegionPos, RegionTexture> entry : bucket.regions.entrySet()) {
+			RegionPos region = entry.getKey();
 			double regionMinX = region.blockX();
 			double regionMinZ = region.blockZ();
 			if (regionMinX + REGION_PIXELS < minX || regionMinX > maxX
 				|| regionMinZ + REGION_PIXELS < minZ || regionMinZ > maxZ) {
 				continue;
 			}
-			matrices.push();
-			matrices.translate(region.blockX(), region.blockZ(), 0.0);
-			DrawBatcher.drawSingle(matrices, null, entry.getValue().id(), REGION_PIXELS, REGION_PIXELS, AtlasRenderer.MAX_LIGHT,
-				0, 0, 0.0F, REGION_PIXELS, REGION_PIXELS, 0, 0, REGION_PIXELS, REGION_PIXELS, argb, true);
-			matrices.pop();
+			batcher.drawRegion(entry.getValue().id, regionMinX, regionMinZ, REGION_PIXELS, argb);
 		}
 	}
 
 	public static void invalidateLayer(String layerId) {
-		ArrayList<Map.Entry<TextureKey, RegionTexture>> entries = new ArrayList<>(TEXTURES.entrySet());
-		for (Map.Entry<TextureKey, RegionTexture> entry : entries) {
-			if (!entry.getKey().layerId().equals(layerId)) continue;
-			MinecraftClient.getInstance().getTextureManager().destroyTexture(entry.getValue().id());
-			TEXTURES.remove(entry.getKey());
+		ArrayList<BucketKey> remove = new ArrayList<>();
+		for (BucketKey key : BUCKETS.keySet()) {
+			if (key.layerId().equals(layerId)) remove.add(key);
 		}
-		DIRTY.keySet().removeIf(key -> key.layerId().equals(layerId));
+		for (BucketKey key : remove) {
+			Bucket bucket = BUCKETS.get(key);
+			if (bucket != null) destroyBucket(key, bucket);
+		}
 	}
 
 	public static int playerYTextureCount() {
 		int count = 0;
-		for (TextureKey key : TEXTURES.keySet()) {
-			if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) count++;
+		for (Map.Entry<BucketKey, Bucket> entry : BUCKETS.entrySet()) {
+			if (entry.getKey().layerId().equals(CaveLayers.PLAYER_Y.id())) count += entry.getValue().regions.size();
 		}
 		return count;
 	}
 
+	public static int totalTextureCount() {
+		return totalTextures;
+	}
+
 	public static void retainPlayerY(Map<RegistryKey<World>, Set<Integer>> keepByDimension) {
-		ArrayList<Map.Entry<TextureKey, RegionTexture>> entries = new ArrayList<>(TEXTURES.entrySet());
-		for (Map.Entry<TextureKey, RegionTexture> entry : entries) {
-			TextureKey key = entry.getKey();
+		ArrayList<BucketKey> remove = new ArrayList<>();
+		for (BucketKey key : BUCKETS.keySet()) {
 			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id())) continue;
 			Set<Integer> keep = keepByDimension.get(key.dimension());
 			if (keep != null && keep.contains(key.playerY())) continue;
-			MinecraftClient.getInstance().getTextureManager().destroyTexture(entry.getValue().id());
-			TEXTURES.remove(key);
+			remove.add(key);
 		}
-		DIRTY.keySet().removeIf(key -> {
-			if (!key.layerId().equals(CaveLayers.PLAYER_Y.id())) return false;
-			Set<Integer> keep = keepByDimension.get(key.dimension());
-			return keep == null || !keep.contains(key.playerY());
-		});
+		for (BucketKey key : remove) {
+			Bucket bucket = BUCKETS.get(key);
+			if (bucket != null) destroyBucket(key, bucket);
+		}
+	}
+
+	private static void setViewportBounds(RegistryKey<World> dimension, double minX, double minZ, double maxX, double maxZ) {
+		lastViewMinX = minX;
+		lastViewMinZ = minZ;
+		lastViewMaxX = maxX;
+		lastViewMaxZ = maxZ;
+	}
+
+	private static boolean regionVisible(RegionPos region) {
+		double minX = region.blockX();
+		double minZ = region.blockZ();
+		double maxX = minX + REGION_PIXELS;
+		double maxZ = minZ + REGION_PIXELS;
+		return maxX >= lastViewMinX - REGION_PIXELS && minX <= lastViewMaxX + REGION_PIXELS
+			&& maxZ >= lastViewMinZ - REGION_PIXELS && minZ <= lastViewMaxZ + REGION_PIXELS;
+	}
+
+	private static void evictOtherNonPlayerLayers(RegistryKey<World> dimension, String keepLayerId) {
+		ArrayList<BucketKey> remove = new ArrayList<>();
+		for (BucketKey key : BUCKETS.keySet()) {
+			if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) continue;
+			if (!key.dimension().equals(dimension) || !key.layerId().equals(keepLayerId)) remove.add(key);
+		}
+		for (BucketKey key : remove) {
+			Bucket bucket = BUCKETS.get(key);
+			if (bucket != null) destroyBucket(key, bucket);
+		}
+	}
+
+	private static void trimNonPlayerToViewport(RegistryKey<World> dimension, String layerId) {
+		if (layerId.equals(CaveLayers.PLAYER_Y.id())) return;
+		BucketKey key = new BucketKey(dimension, layerId, Integer.MIN_VALUE);
+		Bucket bucket = BUCKETS.get(key);
+		if (bucket == null) return;
+		for (RegionPos region : new ArrayList<>(bucket.regions.keySet())) {
+			if (!regionVisible(region)) destroyRegion(key, bucket, region);
+		}
+	}
+
+	private static void reserveSlot(BucketKey requesting, RegionPos requestedRegion) {
+		while (totalTextures >= MAX_REGION_TEXTURES) {
+			if (!evictOne(requesting, requestedRegion)) break;
+		}
+	}
+
+	private static boolean evictOne(BucketKey requesting, RegionPos requestedRegion) {
+		for (Map.Entry<BucketKey, Bucket> entry : new ArrayList<>(BUCKETS.entrySet())) {
+			BucketKey key = entry.getKey();
+			Bucket bucket = entry.getValue();
+			if (bucket.regions.isEmpty()) continue;
+			if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) continue;
+			if (!key.dimension().equals(requesting.dimension()) || !key.layerId().equals(requesting.layerId())) {
+				return destroyOldestRegion(key, bucket);
+			}
+		}
+		boolean requestingPlayerY = requesting.layerId().equals(CaveLayers.PLAYER_Y.id());
+		if (!requestingPlayerY) {
+			Bucket bucket = BUCKETS.get(requesting);
+			if (bucket != null && !bucket.regions.isEmpty()) {
+				for (RegionPos region : new ArrayList<>(bucket.regions.keySet())) {
+					if (region.equals(requestedRegion)) continue;
+					if (!regionVisible(region)) return destroyRegion(requesting, bucket, region);
+				}
+				for (RegionPos region : new ArrayList<>(bucket.regions.keySet())) {
+					if (!region.equals(requestedRegion)) return destroyRegion(requesting, bucket, region);
+				}
+			}
+		}
+		for (Map.Entry<BucketKey, Bucket> entry : new ArrayList<>(BUCKETS.entrySet())) {
+			BucketKey key = entry.getKey();
+			if (key.layerId().equals(CaveLayers.PLAYER_Y.id())) continue;
+			Bucket bucket = entry.getValue();
+			if (!bucket.regions.isEmpty()) return destroyOldestRegion(key, bucket);
+		}
+		return false;
+	}
+
+	private static boolean destroyOldestRegion(BucketKey key, Bucket bucket) {
+		for (RegionPos region : new ArrayList<>(bucket.regions.keySet())) {
+			return destroyRegion(key, bucket, region);
+		}
+		return false;
+	}
+
+	private static boolean destroyRegion(BucketKey key, Bucket bucket, RegionPos region) {
+		RegionTexture removed = bucket.regions.remove(region);
+		if (removed == null) return false;
+		MinecraftClient.getInstance().getTextureManager().destroyTexture(removed.id);
+		totalTextures--;
+		if (bucket.regions.isEmpty()) BUCKETS.remove(key);
+		return true;
+	}
+
+	private static void destroyBucket(BucketKey key, Bucket bucket) {
+		for (RegionTexture region : bucket.regions.values()) {
+			MinecraftClient.getInstance().getTextureManager().destroyTexture(region.id);
+			totalTextures--;
+		}
+		bucket.regions.clear();
+		BUCKETS.remove(key);
 	}
 
 	public static void reset() {
-		for (RegionTexture region : TEXTURES.values()) {
-			MinecraftClient.getInstance().getTextureManager().destroyTexture(region.id());
+		for (Map.Entry<BucketKey, Bucket> entry : new ArrayList<>(BUCKETS.entrySet())) {
+			Bucket bucket = entry.getValue();
+			for (RegionTexture region : bucket.regions.values()) {
+				MinecraftClient.getInstance().getTextureManager().destroyTexture(region.id);
+				totalTextures--;
+			}
+			bucket.regions.clear();
 		}
-		TEXTURES.clear();
-		DIRTY.clear();
+		BUCKETS.clear();
+		totalTextures = 0;
 	}
 
-	private static RegionTexture regionTexture(TextureKey key) {
-		return TEXTURES.computeIfAbsent(key, ignored -> {
-			NativeImageBackedTexture texture = new NativeImageBackedTexture(REGION_PIXELS, REGION_PIXELS, true);
-			Identifier id = MinecraftClient.getInstance().getTextureManager().registerDynamicTexture(TEXTURE_PREFIX, texture);
-			texture.setFilter(false, false);
-			return new RegionTexture(id, texture);
-		});
+	private static RegionTexture regionTexture(BucketKey key, RegionPos regionPos) {
+		Bucket bucket = BUCKETS.computeIfAbsent(key, ignored -> new Bucket());
+		RegionTexture existing = bucket.regions.get(regionPos);
+		if (existing != null) return existing;
+		reserveSlot(key, regionPos);
+		NativeImageBackedTexture texture = new NativeImageBackedTexture(REGION_PIXELS, REGION_PIXELS, true);
+		Identifier id = MinecraftClient.getInstance().getTextureManager().registerDynamicTexture(TEXTURE_PREFIX, texture);
+		texture.setFilter(false, false);
+		texture.upload();
+		RegionTexture created = new RegionTexture(id, texture);
+		bucket.regions.put(regionPos, created);
+		totalTextures++;
+		return created;
 	}
 }
