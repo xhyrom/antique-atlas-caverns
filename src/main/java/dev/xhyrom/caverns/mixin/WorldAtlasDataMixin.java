@@ -2,7 +2,6 @@ package dev.xhyrom.caverns.mixin;
 
 import dev.xhyrom.caverns.CavernsAtlas;
 import dev.xhyrom.caverns.WorldAtlasDataAccess;
-import folk.sisby.antique_atlas.AntiqueAtlas;
 import folk.sisby.antique_atlas.TileTexture;
 import folk.sisby.antique_atlas.WorldAtlasData;
 import folk.sisby.antique_atlas.gui.AtlasScreen;
@@ -18,7 +17,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.BitSet;
-import java.util.HashMap;
 import java.util.Map;
 
 @Mixin(WorldAtlasData.class)
@@ -46,20 +44,13 @@ public abstract class WorldAtlasDataMixin implements WorldAtlasDataAccess {
 	 * cave layer.
 	 */
 	private static boolean caverns$isAtlasRendering() {
-		MinecraftClient client = MinecraftClient.getInstance();
-		if (client.currentScreen instanceof AtlasScreen) return true;
-		if (client.player == null) return false;
-		return AntiqueAtlas.isHandheldAtlas(client.player.getMainHandStack()) || AntiqueAtlas.isHandheldAtlas(client.player.getOffHandStack());
+		return MinecraftClient.getInstance().currentScreen instanceof AtlasScreen;
 	}
 
 	@Inject(method = "onTerrainUpdated", at = @At("TAIL"))
 	private void caverns$onTerrainUpdated(WorldSummary summary, Map<RegionPos, BitSet> chunks, CallbackInfo ci) {
-		// Surveyor can fire this from the integrated server thread; our state is
-		// client-thread owned, so snapshot and hop onto the client thread.
-		Map<RegionPos, BitSet> snapshot = new HashMap<>();
-		chunks.forEach((region, bits) -> snapshot.put(region, (BitSet) bits.clone()));
 		WorldAtlasData self = (WorldAtlasData) (Object) this;
-		MinecraftClient.getInstance().execute(() -> CavernsAtlas.onTerrainUpdated(self, summary, snapshot));
+		CavernsAtlas.queueTerrainUpdate(self, summary, chunks);
 	}
 
 	@Inject(method = "isLoading", at = @At("RETURN"), cancellable = true)

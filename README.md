@@ -41,13 +41,13 @@ Open the Antique Atlas (default `M`), then click the cave bookmark on the right 
 | ![Shallow caves](.github/screenshots/shallow-caves.png) | ![Deep caves](.github/screenshots/deep-caves.png) |
 | Overview band of caves between Y 1 and 61. | Overview band of caves between Y -63 and 0. |
 
-Waypoints, player pins, zooming, panning and the book frame keep working in cave modes. Cave layers work in the Overworld; in dimensions that are not supported, the cave bookmark is hidden completely.
+Waypoints, player pins, zooming, panning and the book frame keep working in cave modes. Cave layers work in the Overworld; in dimensions that are not supported, the cave bookmark is hidden completely. Cave layers render in the atlas book screen; the handheld atlas keeps showing the surface map.
 
 When you are on the surface, **Caves at Y** is mostly blank parchment with sparse rock flecks. Dig or fly down into a cave and the ink layout appears at your level.
 
 ## With Antique Atlas: Glimpse
 
-If [Antique Atlas: Glimpse](https://github.com/xhyrom/antique-atlas-glimpse) is installed, its minimap HUD switches to **Caves at Y** automatically while you are under a solid roof underground, with a `Caves at Y <y>` badge, and returns to the surface map when you are back outside. This works whichever layer the book is showing. Turn it off with `autoCaves = false` in Glimpse's config.
+If [Antique Atlas: Glimpse](https://github.com/xhyrom/antique-atlas-glimpse) is installed, its minimap HUD switches to **Caves at Y** automatically while you are under a solid roof underground, with a `Caves at Y <y>` badge, and returns to the surface map when you are back outside. This works whichever layer the book is showing. Turn it off with `autoCaves = false` in Glimpse's config. The roof check follows Xaero's automatic cave mode: a 3x3 solid roof area, sky-light rejection outdoors, and a 1 second switch delay. `hudRoofRadius` (0 = 1x1, 1 = 3x3, 2 = 5x5) and `hudCaveToggleDelayMs` adjust this in Caverns' config.
 
 <p align="center">
   <img src=".github/screenshots/hud-caves.png" alt="Glimpse HUD showing Caves at Y -31 underground" width="300">

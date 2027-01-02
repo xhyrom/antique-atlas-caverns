@@ -6,9 +6,13 @@ import folk.sisby.kaleido.lib.quiltconfig.api.annotations.IntegerRange;
 import folk.sisby.kaleido.lib.quiltconfig.api.values.ValueList;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.registry.RegistryKey;
+import net.minecraft.util.Identifier;
 import net.minecraft.world.World;
+import org.jetbrains.annotations.Nullable;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 @SuppressWarnings("CanBeFinal")
 public class CavernsConfig extends WrappedConfig {
@@ -31,7 +35,35 @@ public class CavernsConfig extends WrappedConfig {
 	@IntegerRange(min = 0, max = 24)
 	public int playerYRange = 8;
 
-	public boolean isSupported(RegistryKey<World> dimension) {
-		return dimension != null && dimensions.contains(dimension.getValue().toString());
+	@Comment("Radius of the solid roof square used to detect the cave HUD automatically.")
+	@Comment("0 checks 1x1, 1 checks 3x3, 2 checks 5x5, matching Xaero's roof size option.")
+	@IntegerRange(min = 0, max = 2)
+	public int hudRoofRadius = 1;
+
+	@Comment("Milliseconds the roof state must stay unchanged before the HUD switches between surface and caves.")
+	@IntegerRange(min = 0, max = 5000)
+	public int hudCaveToggleDelayMs = 1000;
+
+	private List<String> cachedDimensions;
+	private List<String> cachedValues = List.of();
+	private Set<Identifier> cachedSupported = Set.of();
+
+	private Set<Identifier> supportedDimensions() {
+		List<String> current = dimensions == null ? List.of() : dimensions;
+		if (current != cachedDimensions || !current.equals(cachedValues)) {
+			cachedDimensions = current;
+			cachedValues = List.copyOf(current);
+			Set<Identifier> parsed = new HashSet<>();
+			for (String value : current) {
+				Identifier identifier = Identifier.tryParse(value);
+				if (identifier != null) parsed.add(identifier);
+			}
+			cachedSupported = Set.copyOf(parsed);
+		}
+		return cachedSupported;
+	}
+
+	public boolean isSupported(@Nullable RegistryKey<World> dimension) {
+		return dimension != null && supportedDimensions().contains(dimension.getValue());
 	}
 }

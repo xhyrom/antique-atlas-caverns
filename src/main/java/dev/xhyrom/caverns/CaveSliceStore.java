@@ -48,6 +48,14 @@ public final class CaveSliceStore {
 		return STORE.isRegionReady(dimension, pos);
 	}
 
+	public static CaveRegionStore.ProfileState profileState(RegistryKey<World> dimension, ChunkPos pos) {
+		return STORE.profileState(dimension, pos);
+	}
+
+	public static boolean isRegionLoadFailed(RegistryKey<World> dimension, ChunkPos pos) {
+		return STORE.isRegionLoadFailed(dimension, pos);
+	}
+
 	public static void putProfile(RegistryKey<World> dimension, ChunkPos pos, ChunkSliceProfile profile) {
 		STORE.putProfile(dimension, pos, profile);
 	}
@@ -58,6 +66,10 @@ public final class CaveSliceStore {
 
 	public static void flushAll() {
 		STORE.flushAll();
+	}
+
+	public static boolean flushAllAndWait(long timeoutMs) {
+		return STORE.flushAllAndWait(timeoutMs);
 	}
 
 	public static void clear() {
